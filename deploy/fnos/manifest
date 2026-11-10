@@ -16,7 +16,7 @@
   "environment": {
     "MFP_AUTH_TOKEN": {"required": true, "secret": true},
     "MFP_SCRIPTS_PATH": "/scripts",
-    "MFP_TICK_HZ": "20"
+    "MFP_TICK_HZ": "100"
   },
   "healthcheck": {"path": "/health/live", "intervalSeconds": 30},
   "upgrade": {"preserveVolumes": true},

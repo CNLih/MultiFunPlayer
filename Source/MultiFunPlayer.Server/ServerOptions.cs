@@ -1,3 +1,4 @@
+using MultiFunPlayer.Application;
 namespace MultiFunPlayer.Server;
 
 public sealed class ServerOptions
@@ -6,15 +7,16 @@ public sealed class ServerOptions
 
     public string ScriptsPath { get; set; } = "scripts";
 
-    /// <summary>Maximum host tick rate. Values above 20 are capped.</summary>
-    public int TickHz { get; set; } = 20;
+    /// <summary>Host tick rate. Values above <see cref="PlaybackRates.MaximumHz"/> are capped.</summary>
+    public int TickHz { get; set; } = PlaybackRates.DefaultHz;
 
     public int MaxWebSocketClients { get; set; } = 16;
 
     public string? AuthToken { get; set; }
 
     public static int ResolveTickHz(IConfiguration configuration)
-        => ResolveBoundedInt(configuration, "MFP_TICK_HZ", "MultiFunPlayer:TickHz", 20, 1, 20);
+        => ResolveBoundedInt(configuration, "MFP_TICK_HZ", "MultiFunPlayer:TickHz",
+            PlaybackRates.DefaultHz, PlaybackRates.MinimumHz, PlaybackRates.MaximumHz);
 
     public static int ResolveMaxWebSocketClients(IConfiguration configuration)
         => ResolveBoundedInt(configuration, "MFP_MAX_WEBSOCKET_CLIENTS", "MultiFunPlayer:MaxWebSocketClients", 16, 1, 128);

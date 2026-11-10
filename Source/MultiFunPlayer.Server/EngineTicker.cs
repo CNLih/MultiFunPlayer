@@ -10,6 +10,7 @@ public sealed class EngineTicker : BackgroundService
     private readonly ILogger<EngineTicker> _logger;
     private readonly TimeSpan _interval;
     private long _lastRevision = -1;
+    private long _lastBroadcastTimestamp;
     private readonly Channel<bool> _wake = Channel.CreateBounded<bool>(
         new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
 
@@ -55,6 +56,12 @@ public sealed class EngineTicker : BackgroundService
         if (snapshot.Revision != Interlocked.Read(ref _lastRevision))
         {
             Interlocked.Exchange(ref _lastRevision, snapshot.Revision);
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(_lastBroadcastTimestamp);
+            if (_lastBroadcastTimestamp != 0 && elapsed.TotalSeconds < 1d / PlaybackRates.MaximumUiSnapshotHz
+                && snapshot.State == PlayerState.Playing)
+                return;
+            _lastBroadcastTimestamp = now;
             _broadcaster.Publish(snapshot);
         }
     }

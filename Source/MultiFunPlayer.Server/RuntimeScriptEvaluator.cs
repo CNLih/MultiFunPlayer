@@ -73,13 +73,23 @@ public sealed class RuntimeScriptEvaluator
             if (!result.IsSuccess)
                 return LogFailure(scriptId, "The script could not be parsed as a Funscript.");
 
-            evaluator = new ScriptEngine();
-            if (result.Resources is { Count: > 0 })
-                evaluator.Load(result.Resources);
-            else if (result.Resource is not null)
-                evaluator.Load(result.Resource, "L0");
-            else
+            var tracks = new Dictionary<string, AxisScript>(StringComparer.OrdinalIgnoreCase);
+            AddTracks(tracks, result, scriptId);
+            foreach (var related in RelatedScriptIds(scriptId))
+            {
+                if (related.Equals(scriptId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!_catalog.TryRead(related, out var sibling) || sibling is null)
+                    continue;
+                var siblingResult = FunscriptReader.Default.FromText(sibling.Script.Name,
+                    $"catalog/{sibling.Script.Id}", sibling.Content);
+                if (siblingResult.IsSuccess)
+                    AddTracks(tracks, siblingResult, related);
+            }
+            if (tracks.Count == 0)
                 return LogFailure(scriptId, "The script contains no actions.");
+            evaluator = new ScriptEngine();
+            evaluator.Load(tracks.Values);
 
             if (_cache.Count >= CacheCapacity)
                 _cache.Remove(_cache.Keys.First());
@@ -90,6 +100,55 @@ public sealed class RuntimeScriptEvaluator
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return LogFailure(scriptId, exception.Message);
+        }
+    }
+
+
+    public bool TryGetTracks(string scriptId, out IReadOnlyDictionary<string, KeyframeCollection> tracks)
+    {
+        tracks = new Dictionary<string, KeyframeCollection>();
+        ScriptEngine? evaluator;
+        lock (_gate)
+        {
+            if (!_cache.TryGetValue(scriptId, out evaluator) && !TryLoad(scriptId, out evaluator))
+                return false;
+        }
+        tracks = evaluator!.Tracks.Where(track => track.Resource.Keyframes is not null)
+            .ToDictionary(track => track.AxisName, track => track.Resource.Keyframes!, StringComparer.OrdinalIgnoreCase);
+        return tracks.Count > 0;
+    }
+
+    private void AddTracks(Dictionary<string, AxisScript> tracks, ScriptReaderResult result, string scriptId)
+    {
+        DeviceAxis.InitializeDefaults();
+        if (result.Resources is { Count: > 0 })
+        {
+            foreach (var (axis, resource) in result.Resources)
+                tracks[axis.Name] = new AxisScript(axis.Name, resource, InterpolationType.Pchip);
+            return;
+        }
+        if (result.Resource is null)
+            return;
+        var matches = DeviceAxisUtils.FindAxesMatchingName(scriptId).ToArray();
+        var axisName = matches.FirstOrDefault()?.Name ?? "L0";
+        tracks[axisName] = new AxisScript(axisName, result.Resource, InterpolationType.Pchip);
+    }
+
+    private IEnumerable<string> RelatedScriptIds(string scriptId)
+    {
+        DeviceAxis.InitializeDefaults();
+        var normalized = scriptId.Replace('\\', '/');
+        var directory = Path.GetDirectoryName(normalized)?.Replace('\\', '/') ?? "";
+        var mediaBase = Path.GetFileNameWithoutExtension(DeviceAxisUtils.GetBaseNameWithExtension(Path.GetFileName(normalized)));
+        foreach (var script in _catalog.List())
+        {
+            var other = script.Id.Replace('\\', '/');
+            var otherDirectory = Path.GetDirectoryName(other)?.Replace('\\', '/') ?? "";
+            if (!string.Equals(directory, otherDirectory, StringComparison.OrdinalIgnoreCase))
+                continue;
+            var otherBase = Path.GetFileNameWithoutExtension(DeviceAxisUtils.GetBaseNameWithExtension(script.Name));
+            if (string.Equals(otherBase, mediaBase, StringComparison.OrdinalIgnoreCase))
+                yield return script.Id;
         }
     }
 

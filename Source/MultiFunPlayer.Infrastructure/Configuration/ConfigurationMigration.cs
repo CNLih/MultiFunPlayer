@@ -73,6 +73,8 @@ public sealed class ConfigurationMigrationService
             .Where(axis => !string.Equals(axis.Name, "unknown", StringComparison.Ordinal))
             .ToArray();
 
+        if (ContainsPlaybackSettings(root))
+            warnings.Add("Desktop script playback settings were detected and are not applied by this migration. Re-enter offsets, sync, auto-home, links, and motion providers.");
         var outputs = ReadOutputs(root["OutputTarget"], warnings);
         var mediaSources = ReadMediaSources(root["MediaSource"], warnings);
         var scriptRoots = ReadScriptRoots(root, warnings);
@@ -161,6 +163,23 @@ public sealed class ConfigurationMigrationService
     {
         if (value.Any(property => IsSensitive(property.Key)))
             warnings.Add("Sensitive desktop settings were omitted and must be entered again.");
+    }
+
+    private static bool ContainsPlaybackSettings(JsonObject root)
+    {
+        foreach (var property in root)
+        {
+            if (property.Key.Contains("AutoHome", StringComparison.OrdinalIgnoreCase)
+                || property.Key.Contains("ScriptScale", StringComparison.OrdinalIgnoreCase)
+                || property.Key.Equals("SyncSettings", StringComparison.OrdinalIgnoreCase)
+                || property.Key.Contains("MotionProvider", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (property.Value is JsonObject child && ContainsPlaybackSettings(child))
+                return true;
+            if (property.Value is JsonArray array && array.OfType<JsonObject>().Any(ContainsPlaybackSettings))
+                return true;
+        }
+        return false;
     }
 
     private static bool IsSensitive(string name)

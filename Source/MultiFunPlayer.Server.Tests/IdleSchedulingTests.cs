@@ -121,6 +121,57 @@ public sealed class IdleSchedulingTests
         finally { directory.Delete(recursive: true); }
     }
 
+    [Theory]
+    [InlineData("exact")]
+    [InlineData("fuzzy")]
+    public async Task MediaLifecycleRemainsResponsiveWithAutomaticScriptMatching(string matchMode)
+    {
+        var directory = Directory.CreateTempSubdirectory("mfp-source-lifecycle-");
+        var storage = new StorageOptions
+        {
+            ConfigRoot = Path.Combine(directory.FullName, "config"),
+            LogsRoot = Path.Combine(directory.FullName, "logs")
+        };
+        using var engine = new HeadlessPlayerEngine();
+        var sources = new MediaSourceRegistry(storage, NullLogger<MediaSourceRegistry>.Instance);
+        Task? lifecycle = null;
+        try
+        {
+            await using var outputs = new OutputTargetRegistry(storage, engine,
+                NullLogger<OutputTargetRegistry>.Instance);
+            var catalog = new ScriptCatalog(Path.Combine(directory.FullName, "scripts"));
+            await using var routes = new RuntimeRoutingRegistry(storage, sources, outputs, catalog,
+                new RuntimeScriptMatcher(catalog), NullLogger<RuntimeRoutingRegistry>.Instance);
+            await sources.StartAsync(CancellationToken.None);
+            await outputs.StartAsync(CancellationToken.None);
+            await sources.CreateAsync(new MediaSourceDefinition("internal", "Internal", "internal", "",
+                AutoConnect: false));
+            await outputs.CreateAsync(new OutputTargetDefinition("file", "File", "file", "unused.tcode",
+                Enabled: false, AutoConnect: false));
+            Assert.Equal(RuntimeRoutingOperationStatus.Success,
+                (await routes.SetAsync([new RuntimeSourceRouteDefinition("internal", ["file"],
+                    ScriptMatchMode: matchMode)])).Status);
+
+            // These operations raise Changed while holding the source gate.
+            // Running on a worker lets the timeout catch synchronous re-entry.
+            lifecycle = Task.Run(async () =>
+            {
+                Assert.Equal(MediaSourceOperationStatus.Success, (await sources.ConnectAsync("internal")).Status);
+                Assert.Single(sources.List());
+                Assert.Equal(MediaSourceOperationStatus.Success, (await sources.DisconnectAsync("internal")).Status);
+                Assert.Single(sources.List());
+            });
+            await lifecycle.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        finally
+        {
+            // A regression must fail within the timeout rather than hang test
+            // teardown waiting for the same deadlocked source gate.
+            if (lifecycle is null || lifecycle.IsCompleted) await sources.DisposeAsync();
+            directory.Delete(recursive: true);
+        }
+    }
+
     private static async Task WaitUntil(Func<bool> predicate)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));

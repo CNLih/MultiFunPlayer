@@ -15,6 +15,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using MultiFunPlayer.Application;
 using MultiFunPlayer.Common;
 using MultiFunPlayer.Infrastructure.Media;
 using MultiFunPlayer.Infrastructure.Storage;
@@ -53,7 +54,7 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
 
         Assert.Equal("empty", status.GetProperty("state").GetString(), ignoreCase: true);
         Assert.Equal("v1", capabilities.GetProperty("apiVersion").GetString());
-        Assert.InRange(capabilities.GetProperty("tickHz").GetInt32(), 1, 20);
+        Assert.InRange(capabilities.GetProperty("tickHz").GetInt32(), 1, PlaybackRates.MaximumHz);
         Assert.Contains("media.play", capabilities.GetProperty("commands").EnumerateArray()
             .Select(command => command.GetString()));
         Assert.Contains("media.speed", capabilities.GetProperty("commands").EnumerateArray()
@@ -688,7 +689,7 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
         Assert.Equal(OutputTargetOperationStatus.Invalid, invalid.Status);
 
         var invalidRate = await registry.CreateAsync(new OutputTargetDefinition(
-            "invalid-rate", "Invalid rate", "file", "invalid-rate.tcode", UpdateRateHz: 21));
+            "invalid-rate", "Invalid rate", "file", "invalid-rate.tcode", UpdateRateHz: 334));
         Assert.Equal(OutputTargetOperationStatus.Invalid, invalidRate.Status);
 
         var created = await registry.CreateAsync(new OutputTargetDefinition(
@@ -1537,15 +1538,25 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
                 ScriptMatchMode: "exact")]);
         Assert.Equal("remote.funscript", Assert.Single(saved.Routes!).ScriptId);
 
-        // Switch media path to next_movie.mp4
-        StubNetworkHandler.VlcPlaylistId = 8;
-        StubNetworkHandler.VlcUri = "file:///media/next_movie.mp4";
-        for (var attempt = 0; attempt < 40 && routes.List()[0].ScriptId != "next_movie.funscript"; attempt++)
-            await Task.Delay(50);
+        var evaluator = new RuntimeScriptEvaluator(catalog, NullLogger<RuntimeScriptEvaluator>.Instance);
+        using var ticker = new RuntimeRouteTicker(routes, sources, outputs, engine, evaluator,
+            new ConfigurationBuilder().Build(), NullLogger<RuntimeRouteTicker>.Instance);
+        await ticker.StartAsync(CancellationToken.None);
+        try
+        {
+            StubNetworkHandler.VlcPlaylistId = 8;
+            StubNetworkHandler.VlcUri = "file:///media/next_movie.mp4";
+            for (var attempt = 0; attempt < 40 && routes.List()[0].ScriptId != "next_movie.funscript"; attempt++)
+                await Task.Delay(50);
 
-        Assert.Equal("next_movie.funscript", routes.List()[0].ScriptId);
-        StubNetworkHandler.VlcPlaylistId = 7;
-        StubNetworkHandler.VlcUri = "file:///media/remote.mp4";
+            Assert.Equal("next_movie.funscript", routes.List()[0].ScriptId);
+        }
+        finally
+        {
+            await ticker.StopAsync(CancellationToken.None);
+            StubNetworkHandler.VlcPlaylistId = 7;
+            StubNetworkHandler.VlcUri = "file:///media/remote.mp4";
+        }
     }
 
     [Fact]

@@ -20,6 +20,13 @@ public sealed record AxisConfiguration(
     public static AxisConfiguration Default(string axis)
         => new(axis);
 
+    /// <summary>New-install desktop defaults. Stored interpolation and range still win when present.</summary>
+    public static AxisConfiguration DesktopDefault(DeviceAxis axis)
+        => new(axis.Name, Interpolation: InterpolationType.Pchip)
+        {
+            Playback = PlaybackAxisOptions.Desktop(axis)
+        };
+
     public AxisConfiguration Normalize()
     {
         if (string.IsNullOrWhiteSpace(Axis))
@@ -40,8 +47,11 @@ public sealed record AxisConfiguration(
                 || MaximumTravel.Value > 1_000_000))
             throw new ArgumentOutOfRangeException(nameof(MaximumTravel),
                 "Maximum travel must be greater than 0 and no more than 1000000.");
-        return this;
+        return this with { Playback = Playback.Normalize(Axis) };
     }
+
+    /// <summary>Script, sync, and auto-home policy. Mechanical range stays on this record.</summary>
+    public PlaybackAxisOptions Playback { get; init; } = new();
 
     /// <summary>Applies limit, inversion, and configured output range.</summary>
     public double Apply(double value)

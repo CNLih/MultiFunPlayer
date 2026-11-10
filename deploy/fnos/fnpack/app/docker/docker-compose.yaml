@@ -16,7 +16,7 @@ services:
       MFP_CONFIG_PATH: /config
       MFP_KEYS_PATH: /keys
       MFP_LOGS_PATH: /logs
-      MFP_TICK_HZ: ${MFP_TICK_HZ:-20}
+      MFP_TICK_HZ: ${MFP_TICK_HZ:-100}
       MFP_PLATFORM: fnos
       MFP_FNOS_SYSTEM_VERSION: ${TRIM_SYS_VERSION:-}
     volumes:

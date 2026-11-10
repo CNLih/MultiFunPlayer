@@ -38,7 +38,7 @@ public sealed record OutputTargetDefinition(
     bool DtrEnable = false,
     bool RtsEnable = false,
     string SourceAxis = "L0",
-    int UpdateRateHz = 20,
+    int UpdateRateHz = PlaybackRates.DefaultHz,
     string? DeviceName = null,
     uint? DeviceIndex = null,
     string ActuatorType = "Vibrate",
@@ -78,7 +78,7 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
         _storage = storage;
         _engine = engine;
         _logger = logger;
-        _engineTickHz = configuration is null ? 20 : ServerOptions.ResolveTickHz(configuration);
+        _engineTickHz = configuration is null ? PlaybackRates.DefaultHz : ServerOptions.ResolveTickHz(configuration);
         _theHandyConnectionKeyProvider = theHandyConnectionKeyProvider
             ?? (() => Environment.GetEnvironmentVariable("MFP_THE_HANDY_CONNECTION_KEY"));
         _theHandyHandlerFactory = theHandyHandlerFactory;
@@ -756,8 +756,8 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
             return "endpoint is required and must be at most 2048 characters.";
         if (ValidateSourceAxis(definition.SourceAxis) is not null)
             return "sourceAxis must contain only letters, numbers, '-' or '_', and be at most 64 characters.";
-        if (definition.UpdateRateHz is < 1 or > 20)
-            return "updateRateHz must be between 1 and 20.";
+        if (definition.UpdateRateHz is < PlaybackRates.MinimumHz or > PlaybackRates.MaximumHz)
+            return $"updateRateHz must be between {PlaybackRates.MinimumHz} and {PlaybackRates.MaximumHz}.";
         return null;
     }
 

@@ -45,6 +45,20 @@ public sealed class ScriptCatalog
         }
     }
 
+    public ScriptCatalog(IReadOnlyList<string> roots)
+    {
+        if (roots is null || roots.Count == 0)
+            throw new ArgumentException("At least one scripts root is required.", nameof(roots));
+        _roots = roots.Select(path => Path.GetFullPath(path))
+            .Distinct(StringComparer.Ordinal)
+            .ToImmutableArray();
+        foreach (var root in _roots)
+        {
+            Directory.CreateDirectory(root);
+            EnsureNotReparse(root);
+        }
+    }
+
     public ScriptCatalog(string root)
     {
         if (string.IsNullOrWhiteSpace(root))
@@ -68,7 +82,7 @@ public sealed class ScriptCatalog
     /// <summary>All scripts across every root and subdirectory, ordered by id.</summary>
     public IReadOnlyList<ScriptDescriptor> List()
     {
-        var result = new List<ScriptDescriptor>();
+        var result = new Dictionary<string, ScriptDescriptor>(StringComparer.OrdinalIgnoreCase);
         foreach (var root in _roots)
         {
             if (!Directory.Exists(root))
@@ -78,12 +92,16 @@ public sealed class ScriptCatalog
             {
                 if (!Extensions.Contains(Path.GetExtension(path)) || IsReparsePoint(path))
                     continue;
-                var file = new FileInfo(path);
-                var relative = Path.GetRelativePath(rootPath, path).Replace('\\', '/');
-                result.Add(new ScriptDescriptor(relative, file.Name, file.Length, file.LastWriteTimeUtc));
+                var fullPath = Path.GetFullPath(path);
+                var file = new FileInfo(fullPath);
+                var relative = Path.GetRelativePath(rootPath, fullPath).Replace('\\', '/');
+                var descriptor = new ScriptDescriptor(relative, file.Name, file.Length, file.LastWriteTimeUtc);
+                if (!result.TryGetValue(fullPath, out var existing) || relative.Length < existing.Id.Length)
+                    result[fullPath] = descriptor;
             }
         }
-        return result.OrderBy(descriptor => descriptor.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+        return result.Values.OrderBy(descriptor => descriptor.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+
     }
 
     /// <summary>Scripts whose id or file name contains <paramref name="query"/> (ordinal-ignore-case).</summary>

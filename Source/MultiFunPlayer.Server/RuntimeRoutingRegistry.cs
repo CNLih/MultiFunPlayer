@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Threading.Channels;
 using MultiFunPlayer.Application;
+using MultiFunPlayer.Common;
 using MultiFunPlayer.Infrastructure.Storage;
 
 namespace MultiFunPlayer.Server;
@@ -51,14 +52,9 @@ public sealed class RuntimeRoutingRegistry : IHostedService, IAsyncDisposable
         {
             _logger.LogWarning(exception, "Runtime route persistence is unavailable.");
         }
-        _sources.Changed += OnMediaSourcesChanged;
-    }
-
-    private void OnMediaSourcesChanged()
-    {
-        if (Volatile.Read(ref _disposed) != 0)
-            return;
-        RefreshScriptBindings();
+        // RuntimeRouteTicker refreshes bindings after its queued source-change
+        // wakeup. A synchronous handler here would re-enter the source registry
+        // while a connect/disconnect operation holds its non-reentrant gate.
     }
 
     public event Action? Changed;
@@ -328,7 +324,6 @@ public sealed class RuntimeRoutingRegistry : IHostedService, IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _sources.Changed -= OnMediaSourcesChanged;
             _gate.Dispose();
         }
         return ValueTask.CompletedTask;
@@ -348,6 +343,9 @@ public sealed class RuntimeRouteTicker : BackgroundService
         new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
     private RuntimeSourceRouteDefinition[]? _lastRoutes;
     private readonly HashSet<string> _loopTriggered = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, PlaybackSession> _playback = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RouteClock> _clocks = new(StringComparer.OrdinalIgnoreCase);
+    private long _lastTickTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
 
     public RuntimeRouteTicker(RuntimeRoutingRegistry routes, MediaSourceRegistry sources,
         OutputTargetRegistry outputs, HeadlessPlayerEngine engine,
@@ -389,7 +387,8 @@ public sealed class RuntimeRouteTicker : BackgroundService
                 {
                     timer?.Dispose();
                     timer = null;
-                    while (_wake.Reader.TryRead(out _)) { }
+                    // Keep changes queued during TickAsync so an idle route
+                    // cannot miss the only notification for a new media path.
                     await _wake.Reader.ReadAsync(stoppingToken).ConfigureAwait(false);
                 }
             }
@@ -424,6 +423,12 @@ public sealed class RuntimeRouteTicker : BackgroundService
             _scriptEvaluator.RetainScripts(routes.Where(route => route.ScriptId is not null)
                 .Select(route => route.ScriptId!).ToHashSet(StringComparer.OrdinalIgnoreCase));
             _loopTriggered.Clear();
+            var live = routes.Select(route => route.SourceId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var stale in _playback.Keys.Where(id => !live.Contains(id)).ToArray())
+            {
+                _playback.Remove(stale);
+                _clocks.Remove(stale);
+            }
             _lastRoutes = routes;
         }
         if (routes.Length == 0) return false;
@@ -452,7 +457,9 @@ public sealed class RuntimeRouteTicker : BackgroundService
                 if (state.Playing)
                 {
                     routePlaying = true;
-                    var elapsed = DateTimeOffset.UtcNow - sample.UpdatedAtUtc;
+                    var elapsed = sample.MonotonicTimestamp == 0
+                        ? DateTimeOffset.UtcNow - sample.UpdatedAtUtc
+                        : System.Diagnostics.Stopwatch.GetElapsedTime(sample.MonotonicTimestamp);
                     position += TimeSpan.FromSeconds(Math.Max(0, elapsed.TotalSeconds) *
                         Math.Clamp(state.PlaybackSpeed, 0.25, 4));
                 }
@@ -463,8 +470,9 @@ public sealed class RuntimeRouteTicker : BackgroundService
             OutputFrame frame;
             if (route.ScriptId is not null)
             {
-                if (!_scriptEvaluator.TryEvaluate(route.ScriptId, position, axisConfigurations, out frame))
+                if (!_scriptEvaluator.TryGetTracks(route.ScriptId, out var tracks))
                     continue;
+                frame = EvaluatePlayback(route.SourceId, position, routePlaying, state?.PlaybackSpeed ?? 1, tracks, axisConfigurations);
             }
             else if (route.ScriptMatchMode == "global")
             {
@@ -497,4 +505,39 @@ public sealed class RuntimeRouteTicker : BackgroundService
         }
         return playing;
     }
+
+    private OutputFrame EvaluatePlayback(string routeId, TimeSpan position, bool playing, double playbackSpeed,
+        IReadOnlyDictionary<string, KeyframeCollection> tracks,
+        IReadOnlyDictionary<string, AxisConfiguration> configurations)
+    {
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        var delta = Math.Clamp(System.Diagnostics.Stopwatch.GetElapsedTime(_lastTickTimestamp, now).TotalSeconds, 0, 0.25);
+        _lastTickTimestamp = now;
+        if (!_playback.TryGetValue(routeId, out var session))
+            _playback[routeId] = session = new PlaybackSession();
+        var seconds = position.TotalSeconds;
+        if (_clocks.TryGetValue(routeId, out var previous))
+        {
+            if (previous.Playing != playing)
+                session.NotifyPlayPause();
+            var expected = previous.Position + Math.Max(0, delta) * previous.Speed;
+            if (Math.Abs(seconds - expected) > 0.35)
+                session.NotifySeek();
+        }
+        _clocks[routeId] = new RouteClock(seconds, playing, Math.Clamp(playbackSpeed, 0.25, 4));
+        var samples = session.Step(seconds, delta, playing, tracks, configurations);
+        var values = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (axis, sample) in samples)
+        {
+            if (sample.Value is not { } value)
+                continue;
+            if (configurations.TryGetValue(axis, out var configuration))
+                value = configuration.Apply(value);
+            values[axis] = value;
+        }
+        return new OutputFrame(position, values, delta * 1000);
+    }
+
+    private readonly record struct RouteClock(double Position, bool Playing, double Speed);
+
 }

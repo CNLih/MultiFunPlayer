@@ -29,8 +29,9 @@ public sealed class RateLimitedOutputSink : IOutputSink, IOutputSinkDiagnostics,
     public RateLimitedOutputSink(IOutputSink inner, int updateRateHz, int? sourceRateHz = null)
     {
         _inner = inner ?? throw new ArgumentNullException(nameof(inner));
-        if (updateRateHz is < 1 or > 20)
-            throw new ArgumentOutOfRangeException(nameof(updateRateHz), "Output rate must be between 1 and 20 Hz.");
+        if (updateRateHz is < PlaybackRates.MinimumHz or > PlaybackRates.MaximumHz)
+            throw new ArgumentOutOfRangeException(nameof(updateRateHz),
+                $"Output rate must be between {PlaybackRates.MinimumHz} and {PlaybackRates.MaximumHz} Hz.");
         if (sourceRateHz is <= 0)
             throw new ArgumentOutOfRangeException(nameof(sourceRateHz), "Source rate must be positive.");
         _innerFaults = inner as IOutputSinkFaults;

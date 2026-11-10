@@ -118,7 +118,7 @@ public sealed record OutputTargetRequest(
     bool DtrEnable = false,
     bool RtsEnable = false,
     string SourceAxis = "L0",
-    int UpdateRateHz = 20,
+    int UpdateRateHz = PlaybackRates.DefaultHz,
     string? DeviceName = null,
     uint? DeviceIndex = null,
     string ActuatorType = "Vibrate",

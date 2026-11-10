@@ -33,7 +33,8 @@ public sealed record MediaSourceDefinition(
 public sealed record MediaClockSample(
     bool Connected,
     MediaClockResponse State,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    long MonotonicTimestamp = 0);
 
 /// <summary>
 /// Persists media source configuration without persisting credentials. The
@@ -131,7 +132,7 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
         {
             if (!_sources.TryGetValue(id, out var source) || ToClockResponse(source) is not { } state)
                 return null;
-            return new(source.Connected, state, source.MediaStateUpdatedAtUtc);
+            return new(source.Connected, state, source.MediaStateUpdatedAtUtc, source.MediaStateTimestamp);
         }
         finally
         {
@@ -619,7 +620,7 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
         source.LastError = null;
         var changed = source.LastMediaState != message.State;
         source.LastMediaState = message.State;
-        source.MediaStateUpdatedAtUtc = DateTimeOffset.UtcNow;
+        TouchMediaClock(source);
         if (changed) Changed?.Invoke();
     }
 
@@ -628,7 +629,7 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
         var changed = source.LastNetworkMediaState != state;
         source.LastNetworkMediaState = state;
         source.LastError = null;
-        source.MediaStateUpdatedAtUtc = DateTimeOffset.UtcNow;
+        TouchMediaClock(source);
         if (changed) Changed?.Invoke();
     }
 
@@ -638,7 +639,7 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
             source.LastNetworkMediaState = network with { Playing = playing };
         if (source.LastMediaState is { } ofs)
             source.LastMediaState = ofs with { Playing = playing };
-        source.MediaStateUpdatedAtUtc = DateTimeOffset.UtcNow;
+        TouchMediaClock(source);
         Changed?.Invoke();
     }
 
@@ -648,7 +649,7 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
             source.LastNetworkMediaState = network with { Position = position };
         if (source.LastMediaState is { } ofs)
             source.LastMediaState = ofs with { Position = position };
-        source.MediaStateUpdatedAtUtc = DateTimeOffset.UtcNow;
+        TouchMediaClock(source);
         Changed?.Invoke();
     }
 
@@ -656,8 +657,15 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
     {
         if (source.LastMediaState is { } ofs)
             source.LastMediaState = ofs with { PlaybackSpeed = playbackSpeed };
-        source.MediaStateUpdatedAtUtc = DateTimeOffset.UtcNow;
+        TouchMediaClock(source);
         Changed?.Invoke();
+    }
+
+
+    private static void TouchMediaClock(RuntimeSource source)
+    {
+        source.MediaStateUpdatedAtUtc = DateTimeOffset.UtcNow;
+        source.MediaStateTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
     }
 
     private async Task DisconnectLockedAsync(RuntimeSource source, CancellationToken cancellationToken)
@@ -810,6 +818,7 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
         public NetworkMediaSourceAdapter? NetworkAdapter { get; set; }
         public NetworkMediaState? LastNetworkMediaState { get; set; }
         public DateTimeOffset MediaStateUpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+        public long MediaStateTimestamp { get; set; } = System.Diagnostics.Stopwatch.GetTimestamp();
     }
 
     private enum MediaSourceCommand
