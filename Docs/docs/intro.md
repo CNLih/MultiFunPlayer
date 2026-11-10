@@ -11,7 +11,9 @@ ASP.NET Core + Web SPA + Linux/Docker/fnOS 便携路径。
 
 - [当前整体框架与代码导读](./migration/architecture-walkthrough.md)：运行边界图、两条播放调用链、Web/3D、NAS 路径和代码阅读顺序。
 - [当前使用、测试、运行与部署](./migration/current-usage-testing-deployment.md)：从源码运行、日常使用、测试和目标部署的统一入口。
-- [Web/Linux 功能矩阵](./migration/feature-matrix.md)：哪些能力已直接实现、需要外部代理或仍被阻塞。
+- [fnOS 安装部署与故障修复交接](./migration/fnos-deployment-runbook.md)：给接手 AI 的实机安装步骤、图标修复、数据恢复和验收记录。
+- [原版播放差异、功能同步与验收标准](./migration/desktop-playback-parity.md)：18 项差异、实施顺序、原版对照方法及发布验收门槛。
+- [Web/Linux 功能矩阵](./migration/feature-matrix.md)：早期迁移范围与规划；当前实现和验收状态需结合代码及实机记录。
 - [Headless Web Operations](./migration/web-operations.md)：认证、备份、升级和故障排查。
 - [Headless Web Architecture](./migration/web-architecture.md)：Core、Application、Infrastructure、Server 和 Web 的职责边界。
 - [贡献指南](./migration/contributing-headless.md)：代码修改和验证要求。

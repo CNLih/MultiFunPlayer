@@ -9,6 +9,13 @@ description: MultiFunPlayer Web/Linux/fnOS 迁移分支的当前操作手册。
 本文档说明截至 **2026-08-10**，当前迁移分支应当如何使用、测试、运行和部署。
 命令默认从仓库根目录执行。
 
+2026-10-30 的 x86 fnOS 实机安装、桌面图标修复、备份恢复和验收记录，见
+[fnOS 安装部署与故障修复交接](./fnos-deployment-runbook.md)。本文下方的历史状态不替代该次实机结果；
+ARM、物理设备等未验证范围仍需独立验收。
+
+Windows 与 Web/Linux/fnOS 的播放行为差异、待同步功能及验收标准，见
+[原版播放一致性清单](./desktop-playback-parity.md)。部署与 API 验收通过不代表播放已与原版一致。
+
 :::warning 当前仍是 Beta/验收阶段
 
 Core、Application、Infrastructure、ASP.NET Server、Web SPA 和主要网络输出路径已经可用，

@@ -3,6 +3,10 @@
 For the complete current source-run, test, Docker, fnOS, and acceptance workflow,
 see [`Docs/docs/migration/current-usage-testing-deployment.md`](../../Docs/docs/migration/current-usage-testing-deployment.md).
 
+For the tested NAS installation sequence, desktop-icon repair, backups, rollback,
+and AI handoff notes, see [fnOS 安装部署与故障修复交接](../../Docs/docs/migration/fnos-deployment-runbook.md)
+(last verified 2026-10-30).
+
 `fnpack/` is an official-template-shaped Docker application project for the
 MultiFunPlayer Web server. It contains the manifest, Docker Compose project,
 Web entry, icons, lifecycle scripts, resource/privilege declarations, and a
@@ -26,8 +30,10 @@ FNPACK=/path/to/fnpack ./build.sh package fnos all
 The wrapper maps fnOS `x86`/`arm` package labels to the Docker image's
 `linux/amd64`/`linux/arm64` builds. It refuses to overwrite an existing FPK
 unless `--force` is supplied. The Compose project uses fnOS's
-`TRIM_SERVICE_PORT` and `TRIM_PKGVAR` variables and preserves separate
-`config`, `keys`, `scripts`, and `logs` shares across upgrade and uninstall.
+`TRIM_SERVICE_PORT` and `TRIM_PKGVAR` variables and uses separate
+`config`, `keys`, `scripts`, and `logs` directories. Back them up before package
+replacement: on the tested NAS, uninstall removed application data and the
+`multifunplayer:local` image tag. Bind mounts do not guarantee uninstall retention.
 
 The image in the Compose project defaults to `multifunplayer:local` so local
 development is deterministic. A release must set `MFP_IMAGE` to the published
