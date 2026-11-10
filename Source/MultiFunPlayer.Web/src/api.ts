@@ -119,6 +119,10 @@ export interface ApiDeviceAxis {
   limitMinimum: number;
   limitMaximum: number;
   maximumTravel?: number | null;
+  motionProvider?: string | null;
+  motionProviderWithoutScript?: boolean;
+  motionProviderWithAxis?: string | null;
+  motionSeed?: number | null;
 }
 
 export interface ApiDeviceAxisRequest {
@@ -131,6 +135,10 @@ export interface ApiDeviceAxisRequest {
   limitMinimum: number;
   limitMaximum: number;
   maximumTravel: number | null;
+  motionProvider?: string | null;
+  motionProviderWithoutScript?: boolean | null;
+  motionProviderWithAxis?: string | null;
+  motionSeed?: number | null;
 }
 
 export interface ApiRuntimeLogEntry {

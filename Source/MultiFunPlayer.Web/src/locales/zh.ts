@@ -22,6 +22,13 @@ export const zh: LocaleSchema = {
     serverConnected: "已连接服务器 API",
     demoMode: "本地演示模式",
   },
+  connection: {
+    connecting: "正在连接服务器",
+    connectingDetail: "正在加载你的脚本、媒体源和设备。",
+    failed: "无法加载服务器数据",
+    failedDetail: "请确认 MultiFunPlayer 正在运行，然后重试连接。",
+    retry: "重试连接",
+  },
   common: {
     connect: "连接",
     disconnect: "断开连接",

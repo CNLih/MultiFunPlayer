@@ -8,6 +8,7 @@ import './styles.css';
 const app = document.querySelector<HTMLDivElement>('#app');
 if (!app) throw new Error('App root is missing');
 const appRoot = app;
+const explicitDemo = new URLSearchParams(window.location.search).get('demo') === '1';
 
 const demoStore = createMockStore();
 const apiClient = new MfpApiClient();
@@ -146,9 +147,9 @@ function renderCalibrationWizardModal(): string {
 
     bodyHtml = `
       <div class="axis-wizard-tools">
-        <button type="button" class="button button-secondary" data-axis-wizard-preset="6axes">{t("wizard.btn6axes")}</button>
-        <button type="button" class="button button-secondary" data-axis-wizard-preset="all">{t("wizard.btnAll")}</button>
-        <button type="button" class="button button-secondary" data-axis-wizard-preset="none">{t("wizard.btnClear")}</button>
+        <button type="button" class="button button-secondary" data-axis-wizard-preset="6axes">${t("wizard.btn6axes")}</button>
+        <button type="button" class="button button-secondary" data-axis-wizard-preset="all">${t("wizard.btnAll")}</button>
+        <button type="button" class="button button-secondary" data-axis-wizard-preset="none">${t("wizard.btnClear")}</button>
       </div>
       <div class="axis-wizard-axes-grid">
         ${cardsHtml}
@@ -157,7 +158,7 @@ function renderCalibrationWizardModal(): string {
     `;
 
     footerHtml = `
-      <button type="button" class="button button-secondary" data-axis-wizard-cancel>{t("common.cancel")}</button>
+      <button type="button" class="button button-secondary" data-axis-wizard-cancel>${t("common.cancel")}</button>
       <button type="button" class="button button-primary" data-axis-wizard-start-calibration ${selectedCount === 0 ? "disabled" : ""}>${t("wizard.startCalibration", { count: selectedCount })}</button>
     `;
   } else if (wizardState.step === "calibrating-min") {
@@ -187,7 +188,7 @@ function renderCalibrationWizardModal(): string {
     `;
 
     footerHtml = `
-      <button type="button" class="button button-secondary" data-axis-wizard-cancel>{t("wizard.cancelWizard")}</button>
+      <button type="button" class="button button-secondary" data-axis-wizard-cancel>${t("wizard.cancelWizard")}</button>
       <button type="button" class="button button-primary" data-axis-wizard-next="min">${t("wizard.nextSetMax")}</button>
     `;
   } else if (wizardState.step === "calibrating-max") {
@@ -257,8 +258,8 @@ function renderCalibrationWizardModal(): string {
 
     footerHtml = `
       <button type="button" class="button button-secondary" data-axis-wizard-cancel>Cancel</button>
-      <button type="button" class="button button-secondary" data-axis-wizard-save="draft">{t("wizard.saveDraft")}</button>
-      <button type="button" class="button button-primary" data-axis-wizard-save="apply">{t("wizard.saveApply")}</button>
+      <button type="button" class="button button-secondary" data-axis-wizard-save="draft">${t("wizard.saveDraft")}</button>
+      <button type="button" class="button button-primary" data-axis-wizard-save="apply">${t("wizard.saveApply")}</button>
     `;
   }
 
@@ -321,12 +322,6 @@ function getRoutes(): { id: Route; label: string; hint: string }[] {
     { id: 'logs', label: t('nav.logs'), hint: t('nav.logsHint') },
   ];
 }
-const routes = new Proxy([] as { id: Route; label: string; hint: string }[], {
-  get: (_target, prop: string | symbol) => {
-    const list = getRoutes();
-    return (list as any)[prop];
-  }
-});
 
 // The default endpoints follow the address the browser uses to reach this
 // server (the fnOS host when deployed), so 127.0.0.1/loopback is replaced by
@@ -429,9 +424,9 @@ function renderDeviceAxisVisualization(axes: DeviceAxisSetting[], state?: AppSta
         <select class="axis-preview-target-select" data-axis-target-select aria-label="Select output target for hardware sync">
           ${targets.map((t) => `<option value="${escapeHtml(t.id)}"${t.id === selectedAxisTargetId ? ' selected' : ''}>${escapeHtml(t.name)} (${escapeHtml(t.protocol)}) · ${statusLabel(t.status)}</option>`).join('')}
         </select>
-        <button type="button" class="button ${isOnline ? 'button-danger' : 'button-primary'}" data-axis-target-toggle="${escapeHtml(activeTarget?.id ?? '')}" ${activeTarget?.status === 'busy' ? 'disabled' : ''}>
+        <button type="button" class="button ${isOnline ? 'button-danger' : 'button-primary'}" data-axis-target-toggle="${escapeHtml(activeTarget?.id ?? '')}" ${activeTarget?.status === 'connecting' ? 'disabled' : ''}>
           <span class="status-dot ${statusClass(activeTarget?.status ?? 'offline')}" aria-hidden="true"></span>
-          <span>${isOnline ? 'Disconnect' : activeTarget?.status === 'busy' ? 'Connecting...' : 'Connect target'}</span>
+          <span>${isOnline ? 'Disconnect' : activeTarget?.status === 'connecting' ? 'Connecting...' : 'Connect target'}</span>
         </button>
       </div>`;
 
@@ -470,7 +465,12 @@ function renderAuthScreen(message = '') {
   appRoot.innerHTML = `<main class="auth-shell"><section class="auth-panel panel" aria-labelledby="auth-title"><div class="brand-lockup"><div class="brand-mark" aria-hidden="true">MFP</div><div><strong>MultiFunPlayer</strong><span>Web access</span></div></div><p class="eyebrow">Protected server</p><h1 id="auth-title">Connect to your control room</h1><p class="page-description">Use an existing access token, or complete the one-time pairing flow.</p>${message ? `<p class="auth-error" role="alert">${escapeHtml(message)}</p>` : ''}<form data-auth-form="server" class="auth-form"><label for="auth-access-token">Access token<input id="auth-access-token" name="accessToken" type="password" autocomplete="current-password" placeholder="Bearer token" /></label><div class="auth-divider"><span>or pair this browser</span></div><label for="auth-pairing-token">Pairing token<input id="auth-pairing-token" name="pairingToken" type="password" autocomplete="one-time-code" placeholder="One-time pairing token" /></label><label for="auth-new-token">New access token<input id="auth-new-token" name="newAuthToken" type="password" autocomplete="new-password" minlength="16" placeholder="At least 16 characters" /></label><div class="auth-actions"><button class="button button-primary" type="submit" data-auth-mode="connect">Connect</button><button class="button button-secondary" type="submit" data-auth-mode="pair">Pair and connect</button></div></form></section></main>`;
 }
 
-async function connectRemoteStore(showError = false): Promise<boolean> {
+function renderConnectionScreen(failed = false) {
+  renderedRoute = null;
+  appRoot.innerHTML = `<main class="auth-shell"><section class="auth-panel panel" aria-labelledby="connection-title"><div class="brand-lockup"><div class="brand-mark">MFP</div><strong>MultiFunPlayer</strong></div><h1 id="connection-title">${t(failed ? 'connection.failed' : 'connection.connecting')}</h1><p class="page-description" role="status">${t(failed ? 'connection.failedDetail' : 'connection.connectingDetail')}</p><button type="button" class="button button-primary" data-action="retry-server-connection">${t('connection.retry')}</button></section></main>`;
+}
+
+async function connectRemoteStore(): Promise<boolean> {
   try {
     const remoteStore = createRemoteStore(apiClient);
     try { await remoteStore.connect(); } catch (error) { remoteStore.close(); throw error; }
@@ -478,7 +478,7 @@ async function connectRemoteStore(showError = false): Promise<boolean> {
     store.close();
     store = remoteStore;
     unsubscribeStore = store.subscribe(onStoreChanged);
-    if (routes.some((route) => route.id === initialRoute)) store.setRoute(initialRoute);
+    if (getRoutes().some((route) => route.id === initialRoute)) store.setRoute(initialRoute);
     return true;
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) {
@@ -487,10 +487,8 @@ async function connectRemoteStore(showError = false): Promise<boolean> {
       renderAuthScreen('The access token was rejected.');
       return false;
     }
-    if (showError) {
-      unsubscribeStore();
-      renderAuthScreen('The server could not be reached. Check the Web entry and try again.');
-    }
+    unsubscribeStore();
+    renderConnectionScreen(true);
     return false;
   }
 }
@@ -505,7 +503,7 @@ function renderShell() {
         </div>
         <div class="demo-chip"><span class="live-dot" aria-hidden="true"></span><span data-bind="connection-mode"></span></div>
         <nav class="nav-list">
-          ${routes.map((route) => `<button class="nav-item" data-route="${route.id}" aria-current="false"><span class="nav-label">${route.label}</span><span class="nav-hint">${route.hint}</span></button>`).join('')}
+          ${getRoutes().map((route) => `<button class="nav-item" data-route="${route.id}" aria-current="false"><span class="nav-label">${route.label}</span><span class="nav-hint">${route.hint}</span></button>`).join('')}
         </nav>
         <div class="sidebar-footer">
           <div class="version-line"><span>Web prototype</span><span>v0.1</span></div>
@@ -558,7 +556,14 @@ function updateChrome(state: AppState) {
   setText('[data-bind="connection-mode"]', state.mode === 'server' ? t('nav.serverConnected') : t('nav.demoMode'));
   setText('[data-bind="route-label"]', getRoutes().find((item) => item.id === state.route)?.label ?? t('nav.workspace'));
   setText('[data-bind="last-sync"]', `${t('nav.synced')} ${state.lastSync}`);
+  setText('[data-action="toggle-language"] span', getLanguage() === 'zh' ? 'English' : '简体中文');
+  const routes = getRoutes();
   appRoot.querySelectorAll<HTMLButtonElement>('.nav-item[data-route]').forEach((button) => {
+    const route = routes.find((item) => item.id === button.dataset.route);
+    const label = button.querySelector<HTMLElement>('.nav-label');
+    const hint = button.querySelector<HTMLElement>('.nav-hint');
+    if (route && label && label.textContent !== route.label) label.textContent = route.label;
+    if (route && hint && hint.textContent !== route.hint) hint.textContent = route.hint;
     const active = button.dataset.route === state.route;
     button.classList.toggle('active', active);
     button.setAttribute('aria-current', active ? 'page' : 'false');
@@ -1020,8 +1025,8 @@ function updateStatusBindings(state: AppState) {
     if (toggleButton && activeTarget) {
       toggleButton.dataset.axisTargetToggle = activeTarget.id;
       toggleButton.className = `button ${isOnline ? 'button-danger' : 'button-primary'}`;
-      toggleButton.innerHTML = `<span class="status-dot ${statusClass(activeTarget.status)}" aria-hidden="true"></span><span>${isOnline ? 'Disconnect' : activeTarget.status === 'busy' ? 'Connecting...' : 'Connect target'}</span>`;
-      toggleButton.disabled = activeTarget.status === 'busy';
+      toggleButton.innerHTML = `<span class="status-dot ${statusClass(activeTarget.status)}" aria-hidden="true"></span><span>${isOnline ? 'Disconnect' : activeTarget.status === 'connecting' ? 'Connecting...' : 'Connect target'}</span>`;
+      toggleButton.disabled = activeTarget.status === 'connecting';
     }
     const liveHint = main.querySelector<HTMLElement>('[data-axis-target-live-hint]');
     if (liveHint) {
@@ -1056,7 +1061,7 @@ function renderOutputs(state: AppState): string {
 }
 
 function renderOutputForm(): string {
-  return `<form class="resource-form panel" data-resource-form="output"><input type="hidden" name="id" /><div class="panel-heading"><div><p class="eyebrow">New device</p><h2>Register output target</h2></div><span class="result-count">Persisted on server</span></div><div class="resource-form-grid"><label for="output-name">Name <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-name" name="name" placeholder="Generated from protocol" /></label><label for="output-protocol">Protocol<select id="output-protocol" name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="websocket">WebSocket</option><option value="file">File</option><option value="serial">Serial</option><option value="the-handy">The Handy</option><option value="buttplug">Buttplug.io</option></select></label><label for="output-endpoint">Endpoint<input id="output-endpoint" name="endpoint" required placeholder="Select a protocol to fill its default" /></label><label for="output-source-axis">Source axis <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-source-axis" name="sourceAxis" pattern="[a-zA-Z0-9_-]*" placeholder="all (empty = all axes)" /></label><label for="output-rate">Update rate <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-rate" name="rate" type="number" min="1" max="20" step="1" value="20" /></label><label for="output-device-name" data-output-field="buttplug">Buttplug device name <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-device-name" name="deviceName" maxlength="256" placeholder="First discovered device" /></label><label for="output-device-index" data-output-field="buttplug">Buttplug device index <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-device-index" name="deviceIndex" type="number" min="0" step="1" placeholder="Auto-select" /></label><label for="output-actuator-type" data-output-field="buttplug">Buttplug actuator <span class="optional-marker" aria-hidden="true">Optional</span><select id="output-actuator-type" name="actuatorType"><option value="Vibrate">Vibrate</option><option value="Oscillate">Oscillate</option><option value="Constrict">Constrict</option><option value="Inflate">Inflate</option><option value="Linear">Linear</option><option value="Rotate">Rotate</option></select></label><label for="output-actuator-index" data-output-field="buttplug">Actuator index <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-actuator-index" name="actuatorIndex" type="number" min="0" step="1" value="0" /></label><label for="output-duration" data-output-field="buttplug">Linear duration <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-duration" name="durationMilliseconds" type="number" min="1" max="60000" step="1" value="50" /></label></div><div class="form-assist"><button class="button button-secondary" type="button" data-action="discover-output">Scan devices</button><button class="button button-secondary" type="button" data-action="test-output-draft">Test connection</button><a class="form-help-link" data-handy-key-help href="https://www.handyfeeling.com/" target="_blank" rel="noopener noreferrer" hidden>Get connection key</a></div><div class="discovery-results" data-discovery-results="output" aria-live="polite" hidden></div><p class="form-hint">Serial scans stable Linux device paths. Buttplug scans through the selected WebSocket server. Other protocols use their common default endpoint and a direct connection test.</p><div class="resource-form-options"><label><input type="checkbox" name="enabled" checked /> Enabled</label><label><input type="checkbox" name="autoConnect" checked /> Connect on startup</label><button class="button button-primary" type="submit">Create target</button><button class="button button-secondary" type="button" data-resource-cancel="output">Cancel</button></div></form>`;
+  return `<form class="resource-form panel" data-resource-form="output"><input type="hidden" name="id" /><div class="panel-heading"><div><p class="eyebrow">New device</p><h2>Register output target</h2></div><span class="result-count">Persisted on server</span></div><div class="resource-form-grid"><label for="output-name">Name <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-name" name="name" placeholder="Generated from protocol" /></label><label for="output-protocol">Protocol<select id="output-protocol" name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="websocket">WebSocket</option><option value="file">File</option><option value="serial">Serial</option><option value="the-handy">The Handy</option><option value="buttplug">Buttplug.io</option></select></label><label for="output-endpoint">Endpoint<input id="output-endpoint" name="endpoint" required placeholder="Select a protocol to fill its default" /></label><label for="output-source-axis">Source axis <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-source-axis" name="sourceAxis" pattern="[a-zA-Z0-9_-]*" placeholder="all (empty = all axes)" /></label><label for="output-rate">Update rate <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-rate" name="rate" type="number" min="1" max="333" step="1" value="100" /></label><label for="output-device-name" data-output-field="buttplug">Buttplug device name <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-device-name" name="deviceName" maxlength="256" placeholder="First discovered device" /></label><label for="output-device-index" data-output-field="buttplug">Buttplug device index <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-device-index" name="deviceIndex" type="number" min="0" step="1" placeholder="Auto-select" /></label><label for="output-actuator-type" data-output-field="buttplug">Buttplug actuator <span class="optional-marker" aria-hidden="true">Optional</span><select id="output-actuator-type" name="actuatorType"><option value="Vibrate">Vibrate</option><option value="Oscillate">Oscillate</option><option value="Constrict">Constrict</option><option value="Inflate">Inflate</option><option value="Linear">Linear</option><option value="Rotate">Rotate</option></select></label><label for="output-actuator-index" data-output-field="buttplug">Actuator index <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-actuator-index" name="actuatorIndex" type="number" min="0" step="1" value="0" /></label><label for="output-duration" data-output-field="buttplug">Linear duration <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-duration" name="durationMilliseconds" type="number" min="1" max="60000" step="1" value="50" /></label></div><div class="form-assist"><button class="button button-secondary" type="button" data-action="discover-output">Scan devices</button><button class="button button-secondary" type="button" data-action="test-output-draft">Test connection</button><a class="form-help-link" data-handy-key-help href="https://www.handyfeeling.com/" target="_blank" rel="noopener noreferrer" hidden>Get connection key</a></div><div class="discovery-results" data-discovery-results="output" aria-live="polite" hidden></div><p class="form-hint">Serial scans stable Linux device paths. Buttplug scans through the selected WebSocket server. Other protocols use their common default endpoint and a direct connection test.</p><div class="resource-form-options"><label><input type="checkbox" name="enabled" checked /> Enabled</label><label><input type="checkbox" name="autoConnect" checked /> Connect on startup</label><button class="button button-primary" type="submit">Create target</button><button class="button button-secondary" type="button" data-resource-cancel="output">Cancel</button></div></form>`;
 }
 
 function renderDeviceSettings(state: AppState): string {
@@ -1261,7 +1266,7 @@ function readOutputTargetForm(form: HTMLFormElement): OutputTargetInput {
   return {
     id: value('id'), name: value('name'), protocol: value('protocol'), endpoint: value('endpoint'),
     sourceAxis: value('sourceAxis') || (['tcp', 'udp', 'websocket', 'serial', 'file'].includes(value('protocol')) ? '' : 'L0'),
-    rate: Number(value('rate')) || 20,
+    rate: Number(value('rate')) || 100,
     enabled: values.get('enabled') === 'on', autoConnect: values.get('autoConnect') === 'on',
     deviceName: value('deviceName') || null, deviceIndex: rawDeviceIndex ? Number(rawDeviceIndex) : null,
     actuatorType: value('actuatorType') || 'Vibrate', actuatorIndex: Number(value('actuatorIndex')) || 0,
@@ -1761,7 +1766,7 @@ function handleClick(event: MouseEvent) {
       const form = currentAxisForm();
       if (form) {
         const inputs = readDeviceAxisForm(form);
-        void store.setDeviceAxes(inputs)
+        void store.updateDeviceAxes(inputs)
           .then(() => showToast('Calibrated axis configuration applied & saved!'))
           .catch((err: unknown) => showToast(err instanceof Error ? err.message : 'Calibration save failed', 'error'));
       }
@@ -1900,6 +1905,10 @@ function handleClick(event: MouseEvent) {
     return;
   }
   const action = target.closest<HTMLElement>('[data-action]')?.dataset.action;
+  if (action === 'retry-server-connection') {
+    window.location.reload();
+    return;
+  }
   if (action === 'discover-media') {
     const form = target.closest<HTMLFormElement>('[data-resource-form="media"]');
     const button = target.closest<HTMLButtonElement>('button');
@@ -2150,7 +2159,7 @@ async function handleSubmit(event: SubmitEvent) {
         if (!authToken) throw new Error('Enter an access token or choose pairing.');
         apiClient.setToken(authToken);
       }
-      await connectRemoteStore(true);
+      await connectRemoteStore();
     } catch (error) {
       renderAuthScreen(error instanceof Error ? error.message : 'Authentication failed.');
     }
@@ -2450,7 +2459,8 @@ appRoot.addEventListener('submit', (event) => { void handleSubmit(event); });
 appRoot.addEventListener('input', handleInput);
 appRoot.addEventListener('change', handleInput);
 importInput.addEventListener('change', () => { void importSelectedFile(); });
-unsubscribeStore = store.subscribe(onStoreChanged);
+if (explicitDemo) unsubscribeStore = store.subscribe(onStoreChanged);
+else renderConnectionScreen();
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     stopAxisPreviewAnimations();
@@ -2458,7 +2468,7 @@ document.addEventListener('visibilitychange', () => {
     statusRenderTimer = undefined;
   }
   store.setVisible(!document.hidden);
-  onStoreChanged(store.getState(), 'status');
+  if (explicitDemo || store.getState().mode === 'server') onStoreChanged(store.getState(), 'status');
 });
 window.addEventListener('pagehide', (event) => {
   if (event.persisted) store.setVisible(false); else store.close();
@@ -2472,7 +2482,7 @@ window.addEventListener('pagehide', (event) => {
 window.addEventListener('pageshow', (event) => {
   if (!event.persisted) return;
   store.setVisible(!document.hidden);
-  onStoreChanged(store.getState(), 'full');
+  if (explicitDemo || store.getState().mode === 'server') onStoreChanged(store.getState(), 'full');
 });
 window.addEventListener('resize', () => {
   if (store.getState().route === 'runtime') drawRuntimeWires();
@@ -2486,10 +2496,10 @@ window.addEventListener('storage', (event) => {
 const fnosAuthorizationCallback = consumeFnosAuthorizationCallback();
 const initialRoute = window.location.hash.slice(1) as Route;
 
-// A static preview remains useful without a backend. When served by ASP.NET
-// Core, promote the same UI to the authenticated server store automatically.
+// Demo data is opt-in. A pending or failed server connection must never display
+// simulated sources, scripts or devices as the live application.
 void (async () => {
-  if (new URLSearchParams(window.location.search).get('demo') === '1') return;
+  if (explicitDemo) return;
   await connectRemoteStore();
   if (fnosAuthorizationCallback?.status === 'authorized')
     showToast('Folder authorized. Restart MultiFunPlayer to mount it.');
@@ -2497,5 +2507,5 @@ void (async () => {
     showToast(fnosAuthorizationCallback.message, 'error');
 })();
 
-if (routes.some((route) => route.id === initialRoute)) store.setRoute(initialRoute);
+if (getRoutes().some((route) => route.id === initialRoute)) store.setRoute(initialRoute);
 if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => undefined));

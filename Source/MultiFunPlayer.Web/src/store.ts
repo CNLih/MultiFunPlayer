@@ -120,6 +120,10 @@ export interface DeviceAxisSetting {
   limitMinimum: number;
   limitMaximum: number;
   maximumTravel: number | null;
+  motionProvider?: string | null;
+  motionProviderWithoutScript?: boolean;
+  motionProviderWithAxis?: string | null;
+  motionSeed?: number | null;
 }
 
 const fixedDeviceAxisNames = ['L0', 'L1', 'L2', 'R0', 'R1', 'R2', 'V0', 'V1', 'A0', 'A1', 'A2'];
@@ -758,7 +762,7 @@ export function createRemoteStore(client: MfpApiClient) {
     protocol: target.protocol.toUpperCase(),
     endpoint: target.endpoint,
     sourceAxis: target.sourceAxis || 'L0',
-    rate: target.updateRateHz || 20,
+    rate: target.updateRateHz || 100,
     status: statusFromConnection(target.connected, target.lastError),
     lastPacket: target.lastSentAtUtc ? new Date(target.lastSentAtUtc).toLocaleTimeString() : target.lastError ?? 'Never',
     sentFrames: target.sentFrames ?? 0,
@@ -787,6 +791,10 @@ export function createRemoteStore(client: MfpApiClient) {
     limitMinimum: axis.limitMinimum,
     limitMaximum: axis.limitMaximum,
     maximumTravel: axis.maximumTravel ?? null,
+    motionProvider: axis.motionProvider ?? null,
+    motionProviderWithoutScript: axis.motionProviderWithoutScript ?? false,
+    motionProviderWithAxis: axis.motionProviderWithAxis ?? null,
+    motionSeed: axis.motionSeed ?? null,
   });
   const logsFromResponse = (response: ApiLogsResponse): ActivityLog[] => response.items.map((item, index) => ({
     id: Date.parse(item.timestampUtc) || Date.now() + index,
@@ -885,6 +893,10 @@ export function createRemoteStore(client: MfpApiClient) {
     limitMinimum: input.limitMinimum,
     limitMaximum: input.limitMaximum,
     maximumTravel: input.maximumTravel,
+    motionProvider: input.motionProvider,
+    motionProviderWithoutScript: input.motionProviderWithoutScript,
+    motionProviderWithAxis: input.motionProviderWithAxis,
+    motionSeed: input.motionSeed,
   });
   const command = (action: () => Promise<StatusResponse>, message: string) => {
     void action().then((status) => {

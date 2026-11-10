@@ -20,6 +20,13 @@ export const en = {
     serverConnected: "Server API connected",
     demoMode: "Local demo mode",
   },
+  connection: {
+    connecting: "Connecting to server",
+    connectingDetail: "Loading your scripts, media sources and devices.",
+    failed: "Unable to load server data",
+    failedDetail: "Check that MultiFunPlayer is running, then retry the connection.",
+    retry: "Retry connection",
+  },
   common: {
     connect: "Connect",
     disconnect: "Disconnect",
