@@ -450,6 +450,9 @@ python3 tools/run-target-acceptance.py \
 ./build.sh package server linux-arm64
 ```
 
+这两个命令分别使用 `linux-x64` / `linux-arm64` 的锁定还原和同 RID 发布，避免把普通 `net10.0` 还原产物用于架构包。普通 Linux 构建、Docker 的框架依赖构建仍沿用原来的可移植锁文件；显式架构包使用 `packages.linux.lock.json`，也可用 `--framework-dependent` 选择依赖系统运行时的产物。交叉打包和校验 ARM 归档不等于在 ARM 或 fnOS 上运行验收。
+
+
 产物位于 `artifacts/server/<target>/`，包括发布目录、`.tar.gz` 和 SHA-256 文件。
 
 ## 7. Docker Compose 部署

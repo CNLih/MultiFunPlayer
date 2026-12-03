@@ -17,6 +17,12 @@ Use `./build.sh package docker local` to build without starting,
 unauthenticated published port is rejected unless the caller explicitly sets
 `MFP_ALLOW_UNAUTHENTICATED=1` for an isolated local environment.
 
+For Linux/fnOS release parity on the same architecture, set `MFP_IMAGE` to the
+same published `repository@sha256:…` in both deployments. On Linux, select it
+with `MFP_IMAGE=repository@sha256:… ./build.sh run docker --no-build` (with
+authentication configured). Record the running image ID on both hosts; a
+matching local tag alone is not artifact provenance.
+
 Production deployments must set either `MFP_AUTH_TOKEN` or the documented
 `MFP_PAIRING_TOKEN` before exposing the port. Leaving both empty is intended
 only for a local, isolated development run.

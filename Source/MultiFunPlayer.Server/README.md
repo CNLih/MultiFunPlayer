@@ -77,10 +77,16 @@ requires an explicit device mapping and permissions in a container.
 
 To import an existing desktop JSON once, set `MFP_LEGACY_CONFIG_PATH` to an
 explicitly mounted file before starting the server. The server reads at most
-4 MiB, omits secret-like fields, writes `migrated-configuration.json` under
-the config volume, and never modifies the source. If that target already
-exists it is left untouched. `GET /api/v1/configuration/migration` reports
-`disabled`, `source-not-found`, `migrated`, `already-present`, or `failed`.
+4 MiB, omits secret-like fields and endpoints with user information, queries,
+or fragments, writes `migrated-configuration.json` under the config volume,
+and never modifies the source. The file is a report, not an active playback,
+calibration, or device configuration. Re-enter required values in the Web UI.
+If the report already exists it is left untouched. A report created by an older
+build may retain credentials embedded in a URL; do not share it. If affected,
+restrict access, rotate the exposed credentials as appropriate, and remove or
+securely quarantine the old report before regenerating it from the original.
+`GET /api/v1/configuration/migration` reports `disabled`, `source-not-found`,
+`migrated`, `already-present`, or `failed`.
 
 `GET /api/v1/adapters` is a versioned, read-only capability inventory. It
 lists portable direct transport contracts (`tcp`, `udp`, `websocket`,
@@ -89,6 +95,51 @@ lists portable direct transport contracts (`tcp`, `udp`, `websocket`,
 connections. Windows-player integrations are marked `external-proxy` or
 `unsupported` with required services; this endpoint does not create pretend
 media/output CRUD resources.
+
+`POST /api/v1/runtime/routes/{sourceId}/navigate` seeks within the named script
+bound to the selected source. The action is one of `bookmark-name`,
+`bookmark-index`, `bookmark-next`, `bookmark-previous`, `chapter-name`,
+`chapter-index`, `chapter-next`, `chapter-previous`, or `script-start`.
+Provide `name` only to a name action and a zero-based `index` only to an index
+action. Script start optionally accepts `offsetSeconds` and `onlyWhenBefore`.
+For example: `{ "action": "bookmark-name", "name": "Intro" }`. The response
+returns the selected `scriptId` and seek `positionSeconds`. No destination is
+HTTP 404; no named binding or usable media clock is HTTP 409. Invalid selectors
+are HTTP 400. Internal sources share one media clock and must have it loaded;
+external sources must expose a fresh timeline and accept seek. This is not an
+API for editing or running bounded loop segments.
+
+`GET`, `PUT`, and `DELETE /api/v1/runtime/routes/{sourceId}/segment-loop`
+read, set, or clear a bounded loop. `PUT` accepts
+`{ "startSeconds": 0.4, "endSeconds": 0.55 }` or `{ "currentChapter": true }`;
+the latter requires a named bound script. It seeks to the start immediately
+without starting playback. The response contains `active`, both endpoints and
+`ownerSourceId` when active. All Internal routes use a single clock, so another
+Internal route may read the segment but cannot replace or clear its owner's
+segment. A segment temporarily takes priority over whole-media looping; pause
+preserves it, while stop, loading another clip, replacing the bound script or
+removing the owner clears it. An explicit seek at least one second beyond its
+range also clears it. While the bounded wrap is pending, new routed and global
+frames outside the interval are not submitted. The endpoint rejects activation
+when a connected Internal target uses keyframe polling. It does not recall bytes
+already delivered to a receiver or claim physical output isolation. The
+`runtime.segment-loop.internal` capability is independent of external clocks.
+
+`runtime.segment-loop.observed-http` supports Emby and Jellyfin with a named
+script, fresh media observations and a connected fixed output. For these routes
+`PUT` arms the loop and dispatches a seek; it does **not** claim the player moved.
+`GET` reports `phase`: `dispatching`, `awaiting-observation`, `running`,
+`faulted`, or `retired`. TCP output is withheld until the same connection and
+media report in-range progress via a poll started after the seek was accepted.
+An HTTP success or an older poll that completes late does not reopen output.
+A new explicit API or script-navigation seek is also held until independently
+observed. A target strictly within the one-second margins retains the segment;
+a target at or beyond a margin clears it only after the remote sample confirms
+it crossed that margin. A failed seek, confirmation timeout or unexplained seek
+revision faults the binding instead of retrying; changing media or reconnecting
+retires it. Clear or set a new segment if it faults. This observes player state,
+not a remote command ID or hardware action. The Web Runtime cards expose these
+controls for supported sources; other external adapters do not expose bounded loops.
 
 `POST /api/v1/scripts` accepts `{ "id": "name.funscript", "content": "..." }`
 and writes only valid JSON below the configured scripts root. Uploads are

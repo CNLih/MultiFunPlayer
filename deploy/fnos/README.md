@@ -35,10 +35,53 @@ unless `--force` is supplied. The Compose project uses fnOS's
 replacement: on the tested NAS, uninstall removed application data and the
 `multifunplayer:local` image tag. Bind mounts do not guarantee uninstall retention.
 
-The image in the Compose project defaults to `multifunplayer:local` so local
-development is deterministic. A release must set `MFP_IMAGE` to the published
-multi-architecture image before installing the FPK. USB serial access remains
-an explicit device permission and is not enabled by default.
+The development package preserves `${MFP_IMAGE:-multifunplayer:local}`.
+For release acceptance, embed a digest from the real published image so fnOS
+installation cannot fall back to a tag when it does not inherit `MFP_IMAGE`:
+
+```sh
+# RELEASE_IMAGE must be an actual published repository@sha256:… reference.
+FNPACK=/path/to/fnpack ./build.sh package fnos all --image "$RELEASE_IMAGE"
+./deploy/validate-fpk.sh artifacts/fnos/x86/multifunplayer.fpk x86 "$RELEASE_IMAGE"
+./deploy/validate-fpk.sh artifacts/fnos/arm/multifunplayer.fpk arm "$RELEASE_IMAGE"
+MFP_IMAGE="$RELEASE_IMAGE" ./build.sh run docker --no-build
+```
+
+Use a multi-platform image index digest when supplying one reference to both
+packages, or build each architecture separately with its own manifest digest.
+At runtime record the selected architecture and resolved image ID/digest on both
+hosts; a reference in an archive does not prove what actually ran. The FPK does
+not include the image. USB serial remains an explicit opt-in device permission.
+
+On each **isolated** test host, after the candidate is running, collect a
+read-only observation. Use its actual Docker container name or ID. Copy only
+these JSON records back for comparison:
+
+```sh
+# Native Linux Docker host:
+python3 tools/check-container-image-parity.py capture --platform linux \
+  --container "$LINUX_CONTAINER" --expected-image "$RELEASE_IMAGE" --output linux-image.json
+# Actual fnOS test host (with the tool copied over, if necessary):
+python3 tools/check-container-image-parity.py capture --platform fnos \
+  --container "$FNOS_CONTAINER" --expected-image "$RELEASE_IMAGE" --output fnos-image.json
+# Back in the acceptance workspace:
+python3 tools/check-container-image-parity.py compare --linux linux-image.json \
+  --fnos fnos-image.json --expected-image "$RELEASE_IMAGE" --output image-parity.json
+```
+
+The tool needs Docker inspect access only; it does not pull, start, or change a
+container. It projects only selected inspection fields rather than exporting
+environment secrets, mount paths or networks. It checks the exact requested
+immutable reference against the running container and resolves that digest
+locally to its image configuration ID. A match requires distinct daemons and
+containers, matching architecture and image IDs, and the correct platform
+marker. Capture native Linux and fnOS **of the same architecture** separately
+for x86 and ARM; a shared multi-platform index alone is not identical running
+bits. Submit the observation along with the test machine/OS version and the FPK
+install, upgrade, rollback and playback logs. The profile marker can be set on
+ordinary Docker and is not hardware attestation. A comparison pass proves only
+that the submitted records agree on runtime image identity, not host provenance
+or successful deployment and playback.
 
 Run the repository-owned static checks before using `fnpack`:
 
