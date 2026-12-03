@@ -17,6 +17,28 @@ export interface ApiScriptDescriptor {
   lastModifiedUtc: string;
 }
 
+export type RouteNavigationRequest =
+  | { action: 'bookmark-name' | 'chapter-name'; name: string }
+  | { action: 'bookmark-index' | 'chapter-index'; index: number }
+  | { action: 'bookmark-next' | 'bookmark-previous' | 'chapter-next' | 'chapter-previous' }
+  | { action: 'script-start'; offsetSeconds?: number; onlyWhenBefore?: boolean };
+
+export interface RouteNavigationResponse {
+  sourceId: string;
+  scriptId: string;
+  positionSeconds: number;
+}
+
+export type RouteSegmentRequest = { startSeconds: number; endSeconds: number } | { currentChapter: true };
+export type RouteSegmentPhase = 'dispatching' | 'awaiting-observation' | 'running' | 'faulted' | 'retired';
+export interface RouteSegmentStatus {
+  active: boolean;
+  startSeconds?: number | null;
+  endSeconds?: number | null;
+  ownerSourceId?: string | null;
+  phase?: RouteSegmentPhase;
+}
+
 export interface ApiCapabilities {
   apiVersion: string;
   tickHz: number;
@@ -119,6 +141,17 @@ export interface ApiDeviceAxis {
   limitMinimum: number;
   limitMaximum: number;
   maximumTravel?: number | null;
+  linkAxis?: string | null;
+  linkHasPriority?: boolean;
+  autoHomeEnabled?: boolean;
+  autoHomeInsideScript?: boolean;
+  autoHomeDelay?: number;
+  autoHomeDuration?: number;
+  autoHomeTarget?: number | null;
+  smartLimitInputAxis?: string | null;
+  smartLimitMode?: string | null;
+  smartLimitTarget?: number | null;
+  smartLimitPoints?: { x: number; y: number }[] | null;
   motionProvider?: string | null;
   motionProviderWithoutScript?: boolean;
   motionProviderWithAxis?: string | null;
@@ -135,6 +168,17 @@ export interface ApiDeviceAxisRequest {
   limitMinimum: number;
   limitMaximum: number;
   maximumTravel: number | null;
+  linkAxis?: string | null;
+  linkHasPriority?: boolean;
+  autoHomeEnabled?: boolean;
+  autoHomeInsideScript?: boolean;
+  autoHomeDelay?: number;
+  autoHomeDuration?: number;
+  autoHomeTarget?: number | null;
+  smartLimitInputAxis?: string | null;
+  smartLimitMode?: string | null;
+  smartLimitTarget?: number | null;
+  smartLimitPoints?: { x: number; y: number }[] | null;
   motionProvider?: string | null;
   motionProviderWithoutScript?: boolean | null;
   motionProviderWithAxis?: string | null;
@@ -168,6 +212,7 @@ export interface ApiMediaSource {
   implementationStatus: string;
   connected: boolean;
   lastError: string | null;
+  clockStale?: boolean;
   deviceId?: string | null;
   mediaState?: {
     sessionId: string | null;
@@ -198,6 +243,8 @@ export interface ApiRuntimeSourceRoute {
   loopEnabled: boolean;
   scriptId: string | null;
   scriptMatchMode: 'exact' | 'fuzzy' | 'manual' | 'global';
+  syncOnScriptResourceChanged?: boolean;
+  detachedScriptAxes?: string[];
 }
 
 export interface ApiMediaSourceRequest {
@@ -214,6 +261,8 @@ export interface ApiMediaSourceRequest {
   secretValue?: string | null;
 }
 
+export type TCodeAxes = Record<string, { enabled?: boolean; minimum?: number; maximum?: number }>;
+
 export interface ApiOutputTarget {
   id: string;
   name: string;
@@ -229,6 +278,7 @@ export interface ApiOutputTarget {
   droppedFrames: number;
   /** Canonical name for rate-limited samples; absent on older servers. */
   coalescedFrames?: number;
+  supersededFrames?: number;
   failedFrames: number;
   reconnects: number;
   lastSentAtUtc: string | null;
@@ -237,6 +287,11 @@ export interface ApiOutputTarget {
   actuatorType?: string;
   actuatorIndex?: number;
   durationMilliseconds?: number;
+  tcodeAxes?: TCodeAxes | null;
+  tcodeOutputPrecision?: number | null;
+  sendDirtyValuesOnly?: boolean;
+  offloadElapsedTime?: boolean;
+  updateType?: string | null;
 }
 
 export interface ApiOutputTargetRequest {
@@ -253,6 +308,11 @@ export interface ApiOutputTargetRequest {
   actuatorType?: string;
   actuatorIndex?: number;
   durationMilliseconds?: number;
+  tcodeAxes?: TCodeAxes | null;
+  tcodeOutputPrecision?: number | null;
+  sendDirtyValuesOnly?: boolean;
+  offloadElapsedTime?: boolean;
+  updateType?: string | null;
 }
 
 export type StateListener = (status: StatusResponse) => void;
@@ -468,6 +528,26 @@ export class MfpApiClient {
       method: 'POST',
       body: JSON.stringify({ playbackSpeed }),
     });
+  }
+
+  async navigateRoute(sourceId: string, request: RouteNavigationRequest): Promise<RouteNavigationResponse> {
+    return this.request<RouteNavigationResponse>(`/runtime/routes/${encodeURIComponent(sourceId)}/navigate`, {
+      method: 'POST', body: JSON.stringify(request),
+    });
+  }
+
+  getRouteSegment(sourceId: string, signal: AbortSignal): Promise<RouteSegmentStatus> {
+    return this.request<RouteSegmentStatus>(`/runtime/routes/${encodeURIComponent(sourceId)}/segment-loop`, { signal });
+  }
+
+  setRouteSegment(sourceId: string, request: RouteSegmentRequest): Promise<RouteSegmentStatus> {
+    return this.request<RouteSegmentStatus>(`/runtime/routes/${encodeURIComponent(sourceId)}/segment-loop`, {
+      method: 'PUT', body: JSON.stringify(request),
+    });
+  }
+
+  clearRouteSegment(sourceId: string): Promise<RouteSegmentStatus> {
+    return this.request<RouteSegmentStatus>(`/runtime/routes/${encodeURIComponent(sourceId)}/segment-loop`, { method: 'DELETE' });
   }
 
   async listRuntimeRoutes(): Promise<ApiRuntimeSourceRoute[]> {

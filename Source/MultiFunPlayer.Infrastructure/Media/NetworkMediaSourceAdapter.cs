@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -44,6 +45,9 @@ public sealed record NetworkMediaState(
     public static NetworkMediaState Empty { get; } = new(
         null, null, null, null, false, TimeSpan.Zero, TimeSpan.Zero, 1d);
 }
+
+/// <summary>A completed remote observation, stamped before its request began.</summary>
+public sealed record NetworkPlaybackObservation(NetworkMediaState State, long StartedTimestamp);
 
 public sealed record NetworkMediaSourceAdapterOptions
 {
@@ -144,6 +148,8 @@ public sealed class NetworkMediaSourceAdapter : IAsyncDisposable
     public NetworkMediaSourceKind Kind => _kind;
     public Uri Endpoint => _endpoint;
     public string Protocol => _kind.ToString().ToLowerInvariant();
+    public TimeSpan PlaybackSampleMaxAge => TimeSpan.FromTicks(Math.Max(TimeSpan.FromSeconds(1.5).Ticks,
+        _options.PollInterval.Ticks * 3));
     public NetworkMediaConnectionState ConnectionState
     {
         get { lock (_stateGate) return _connectionState; }
@@ -159,6 +165,7 @@ public sealed class NetworkMediaSourceAdapter : IAsyncDisposable
     }
 
     public event Action<NetworkMediaState>? StateChanged;
+    public event Action<NetworkPlaybackObservation>? PlaybackObserved;
     public event Action<NetworkMediaConnectionState>? ConnectionStateChanged;
     public event Action<Exception>? Faulted;
 
@@ -185,8 +192,9 @@ public sealed class NetworkMediaSourceAdapter : IAsyncDisposable
             _vlcPlaylistId = long.MinValue;
             _vlcPath = null;
             _vlcApiVersion = 0;
-            var state = await PollOnceAsync(cancellationToken, includeHandshake: true).ConfigureAwait(false);
-            SetCurrent(state);
+            var pollStarted = Stopwatch.GetTimestamp();
+            var state = await PollWithinDeadlineAsync(cancellationToken, includeHandshake: true).ConfigureAwait(false);
+            SetCurrent(state, pollStarted);
             _pollCancellation = new CancellationTokenSource();
             _pollTask = PollLoopAsync(_pollCancellation.Token);
             SetConnectionState(NetworkMediaConnectionState.Connected, null);
@@ -278,6 +286,27 @@ public sealed class NetworkMediaSourceAdapter : IAsyncDisposable
         };
     }
 
+    // Fractional seeks with a pinned session are available for these two adapters.
+    public bool SupportsObservedSeek => _kind is NetworkMediaSourceKind.Emby or NetworkMediaSourceKind.Jellyfin;
+
+    public Task SendObservedSeekAsync(TimeSpan position, NetworkMediaState expected, bool requirePlaying,
+        CancellationToken cancellationToken = default)
+    {
+        if (position < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(position));
+        var clock = Current;
+        if (!SupportsObservedSeek || !IsConnected || expected == NetworkMediaState.Empty
+            || !SameMedia(clock, expected) || (requirePlaying && !clock.Playing))
+            throw new InvalidOperationException("The expected media timeline is no longer available for seek.");
+        return SendJsonSessionCommandAsync("Seek", new Dictionary<string, string>
+        {
+            ["SeekPositionTicks"] = position.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        }, cancellationToken, expected.SessionId);
+    }
+
+    public static bool SameMedia(NetworkMediaState first, NetworkMediaState other)
+        => first.SessionId == other.SessionId && first.DeviceId == other.DeviceId && first.MediaId == other.MediaId
+            && first.Path == other.Path && first.Duration == other.Duration;
+
     private Task SendPlaybackCommandAsync(bool playing, CancellationToken cancellationToken)
         => _kind switch
         {
@@ -293,9 +322,9 @@ public sealed class NetworkMediaSourceAdapter : IAsyncDisposable
         };
 
     private async Task SendJsonSessionCommandAsync(string command, IReadOnlyDictionary<string, string>? query,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? pinnedSession = null)
     {
-        var sessionId = Current.SessionId;
+        var sessionId = pinnedSession ?? Current.SessionId;
         if (string.IsNullOrWhiteSpace(sessionId))
             throw new InvalidOperationException("The media server has no active playback session.");
         var suffix = query is null || query.Count == 0
@@ -361,8 +390,9 @@ public sealed class NetworkMediaSourceAdapter : IAsyncDisposable
         {
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                var state = await PollOnceAsync(cancellationToken, includeHandshake: false).ConfigureAwait(false);
-                SetCurrent(state);
+                var pollStarted = Stopwatch.GetTimestamp();
+                var state = await PollWithinDeadlineAsync(cancellationToken, includeHandshake: false).ConfigureAwait(false);
+                SetCurrent(state, pollStarted);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
@@ -370,6 +400,23 @@ public sealed class NetworkMediaSourceAdapter : IAsyncDisposable
         {
             SetConnectionState(NetworkMediaConnectionState.Faulted, exception.Message);
             Faulted?.Invoke(exception);
+        }
+    }
+
+    private async Task<NetworkMediaState> PollWithinDeadlineAsync(CancellationToken cancellationToken, bool includeHandshake)
+    {
+        var budget = includeHandshake ? _options.ConnectTimeout : _options.RequestTimeout;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(budget);
+        try
+        {
+            // HttpClient's ResponseHeadersRead timeout does not bound the body.
+            // Use one deadline for the complete sample, including all subrequests.
+            return await PollOnceAsync(deadline.Token, includeHandshake).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{Protocol} media sample timed out after {budget.TotalSeconds:0.###} seconds.");
         }
     }
 
@@ -732,12 +779,18 @@ public sealed class NetworkMediaSourceAdapter : IAsyncDisposable
         cancellation.Dispose();
     }
 
-    private void SetCurrent(NetworkMediaState state)
+    private void SetCurrent(NetworkMediaState state, long startedTimestamp)
     {
         lock (_stateGate)
         {
             _current = state;
             _lastError = null;
+        }
+        if (PlaybackObserved is { } observers)
+        {
+            var observation = new NetworkPlaybackObservation(state, startedTimestamp);
+            foreach (Action<NetworkPlaybackObservation> observer in observers.GetInvocationList())
+                try { observer(observation); } catch { /* observers must not stop the polling loop */ }
         }
         var handlers = StateChanged;
         if (handlers is null)

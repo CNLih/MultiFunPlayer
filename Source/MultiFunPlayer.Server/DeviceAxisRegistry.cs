@@ -36,7 +36,13 @@ public sealed record DeviceAxisResponse(
     string? MotionCurveInterpolation = null,
     IReadOnlyList<MotionCurvePoint>? MotionCurvePoints = null,
     IReadOnlyList<MotionKeyframe>? MotionLoopKeyframes = null,
-    string? MotionLoopInterpolation = null);
+    string? MotionLoopInterpolation = null,
+    bool? LinkHasPriority = null,
+    string? SmartLimitInputAxis = null,
+    string? SmartLimitMode = null,
+    double? SmartLimitTarget = null,
+    IReadOnlyList<SmartLimitPoint>? SmartLimitPoints = null,
+    bool? AutoHomeInsideScript = null);
 
 public sealed record DeviceAxisRequest(
     string? Axis,
@@ -69,7 +75,13 @@ public sealed record DeviceAxisRequest(
     string? MotionCurveInterpolation = null,
     IReadOnlyList<MotionCurvePoint>? MotionCurvePoints = null,
     IReadOnlyList<MotionKeyframe>? MotionLoopKeyframes = null,
-    string? MotionLoopInterpolation = null);
+    string? MotionLoopInterpolation = null,
+    bool? LinkHasPriority = null,
+    string? SmartLimitInputAxis = null,
+    string? SmartLimitMode = null,
+    double? SmartLimitTarget = null,
+    IReadOnlyList<SmartLimitPoint>? SmartLimitPoints = null,
+    bool? AutoHomeInsideScript = null);
 
 public sealed record DeviceAxesRequest(IReadOnlyList<DeviceAxisRequest>? Axes);
 
@@ -196,6 +208,14 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
                 else
                     _logger.LogWarning("Ignoring invalid device axis setting: {Error}", error);
             }
+            // Older servers accepted invalid graphs. Preserve all other
+            // calibration while clearing the offending links before use.
+            while (FindInvalidLink(_axes) is { } invalid)
+            {
+                _logger.LogWarning("Clearing invalid stored script link: {Error}", invalid.Error);
+                var setting = _axes[invalid.Axis];
+                _axes[invalid.Axis] = setting with { Playback = setting.Playback with { LinkAxis = null, LinkHasPriority = false } };
+            }
             _engine.SetAxisConfigurations(_axes.Values);
         }
         finally
@@ -231,15 +251,14 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
     {
         if (!string.Equals(axis, request.Axis ?? axis, StringComparison.OrdinalIgnoreCase))
             return new(DeviceAxisOperationStatus.Invalid, Error: "The route axis must match the request axis.");
-        var definition = FromRequest(axis, request);
-        var previous = _axes.GetValueOrDefault(axis);
-        if (!TryConvert(definition, previous, explicitPlayback: true, authoritativeMotion: false,
-                out var configuration, out var error))
-            return new(DeviceAxisOperationStatus.Invalid, Error: error);
-
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var definition = FromRequest(axis, request);
+            var previous = _axes.GetValueOrDefault(axis);
+            if (!TryConvert(definition, previous, explicitPlayback: true, authoritativeMotion: false,
+                    out var configuration, out var error))
+                return new(DeviceAxisOperationStatus.Invalid, Error: error);
             if (_config is null)
                 return new(DeviceAxisOperationStatus.Unavailable,
                     Error: "The configured root is not writable.");
@@ -248,6 +267,8 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
             {
                 [configuration.Axis] = configuration
             };
+            if (FindInvalidLink(updated) is { } invalid)
+                return new(DeviceAxisOperationStatus.Invalid, Error: invalid.Error);
             await PersistAsync(updated.Values, cancellationToken).ConfigureAwait(false);
             ReplaceLocked(updated.Values);
             return new(DeviceAxisOperationStatus.Success, ToResponse(configuration));
@@ -268,30 +289,31 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
         if (request.Axes is null)
             return new(DeviceAxisOperationStatus.Invalid, Error: "axes is required.");
 
-        var configurations = new Dictionary<string, AxisConfiguration>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in request.Axes)
-        {
-            var definition = FromRequest(item.Axis ?? string.Empty, item);
-            var previous = _axes.GetValueOrDefault(definition.Axis);
-            if (!TryConvert(definition, previous, explicitPlayback: true, authoritativeMotion: false,
-                    out var configuration, out var error))
-                return new(DeviceAxisOperationStatus.Invalid, Error: error);
-            if (!configurations.TryAdd(configuration.Axis, configuration))
-                return new(DeviceAxisOperationStatus.Invalid,
-                    Error: $"Axis '{configuration.Axis}' is duplicated.");
-        }
-
-        var missing = DeviceAxis.All.Where(axis => !configurations.ContainsKey(axis.Name))
-            .Select(axis => axis.Name).ToArray();
-        if (missing.Length > 0 || configurations.Count != DeviceAxis.All.Length)
-        {
-            return new(DeviceAxisOperationStatus.Invalid,
-                Error: $"The complete fixed axis set is required. Missing: {string.Join(", ", missing)}.");
-        }
-
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var configurations = new Dictionary<string, AxisConfiguration>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in request.Axes)
+            {
+                var definition = FromRequest(item.Axis ?? string.Empty, item);
+                var previous = _axes.GetValueOrDefault(definition.Axis);
+                if (!TryConvert(definition, previous, explicitPlayback: true, authoritativeMotion: false,
+                        out var configuration, out var error))
+                    return new(DeviceAxisOperationStatus.Invalid, Error: error);
+                if (!configurations.TryAdd(configuration.Axis, configuration))
+                    return new(DeviceAxisOperationStatus.Invalid,
+                        Error: $"Axis '{configuration.Axis}' is duplicated.");
+            }
+
+            var missing = DeviceAxis.All.Where(axis => !configurations.ContainsKey(axis.Name))
+                .Select(axis => axis.Name).ToArray();
+            if (missing.Length > 0 || configurations.Count != DeviceAxis.All.Length)
+            {
+                return new(DeviceAxisOperationStatus.Invalid,
+                    Error: $"The complete fixed axis set is required. Missing: {string.Join(", ", missing)}.");
+            }
+            if (FindInvalidLink(configurations) is { } invalid)
+                return new(DeviceAxisOperationStatus.Invalid, Error: invalid.Error);
             if (_config is null)
                 return new(DeviceAxisOperationStatus.Unavailable,
                     Error: "The configured root is not writable.");
@@ -379,6 +401,24 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
         _engine.SetAxisConfigurations(_axes.Values);
     }
 
+    private static (string Axis, string Error)? FindInvalidLink(IReadOnlyDictionary<string, AxisConfiguration> axes)
+    {
+        foreach (var axis in axes.Keys)
+        {
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { axis };
+            var current = axis;
+            while (axes[current].Playback.LinkAxis is { Length: > 0 } target)
+            {
+                if (!axes.ContainsKey(target))
+                    return (current, $"Axis '{current}' cannot link to unknown axis '{target}'.");
+                if (!visited.Add(target))
+                    return (current, $"Script link from '{current}' to '{target}' creates a circular axis link.");
+                current = target;
+            }
+        }
+        return null;
+    }
+
     private static DeviceAxisDefinition FromRequest(string axis, DeviceAxisRequest request)
         => new(axis, request.Minimum, request.Maximum, request.Inverted, request.Interpolation,
             request.LimitEnabled, request.LimitMinimum, request.LimitMaximum, request.MaximumTravel,
@@ -388,7 +428,9 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
             request.MotionProviderWithoutScript, request.MotionProviderWithAxis, request.MotionSeed,
             request.MotionPattern, request.MotionCurveDuration, request.MotionCurveLooping,
             request.MotionCurveSyncOnEnd, request.MotionCurveInterpolation, request.MotionCurvePoints,
-            request.MotionLoopKeyframes, request.MotionLoopInterpolation);
+            request.MotionLoopKeyframes, request.MotionLoopInterpolation, request.LinkHasPriority,
+            request.SmartLimitInputAxis, request.SmartLimitMode, request.SmartLimitTarget, request.SmartLimitPoints,
+            request.AutoHomeInsideScript);
 
     private bool TryConvert(DeviceAxisDefinition definition, AxisConfiguration? previous, bool explicitPlayback,
         bool authoritativeMotion, out AxisConfiguration configuration, out string? error)
@@ -412,9 +454,17 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
         var baseline = previous?.Playback ?? desktop;
         if (!explicitPlayback && previous is null)
             baseline = desktop;
+        var smartAxis = definition.SmartLimitInputAxis is null ? baseline.SmartLimitInputAxis
+            : MergeMotionText(definition.SmartLimitInputAxis, null, true)?.ToUpperInvariant();
+        if (smartAxis is not null && !DeviceAxis.All.Any(axis => axis.Name == smartAxis))
+        {
+            error = $"Unknown smart limit input axis '{smartAxis}'.";
+            return false;
+        }
         var playback = baseline with
         {
             AutoHomeEnabled = definition.AutoHomeEnabled ?? baseline.AutoHomeEnabled,
+            AutoHomeInsideScript = definition.AutoHomeInsideScript ?? baseline.AutoHomeInsideScript,
             AutoHomeDelay = definition.AutoHomeDelay ?? baseline.AutoHomeDelay,
             AutoHomeDuration = definition.AutoHomeDuration ?? baseline.AutoHomeDuration,
             AutoHomeTarget = definition.AutoHomeTarget ?? baseline.AutoHomeTarget,
@@ -423,7 +473,12 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
             TimeOffsetSeconds = definition.TimeOffsetSeconds ?? baseline.TimeOffsetSeconds,
             SpeedLimitEnabled = definition.SpeedLimitEnabled ?? baseline.SpeedLimitEnabled,
             SpeedLimitUnitsPerSecond = definition.SpeedLimitUnitsPerSecond ?? baseline.SpeedLimitUnitsPerSecond,
-            LinkAxis = definition.LinkAxis ?? baseline.LinkAxis,
+            SmartLimitInputAxis = smartAxis,
+            SmartLimitMode = definition.SmartLimitMode ?? baseline.SmartLimitMode,
+            SmartLimitTarget = definition.SmartLimitTarget ?? baseline.SmartLimitTarget,
+            SmartLimitPoints = definition.SmartLimitPoints ?? baseline.SmartLimitPoints,
+            LinkAxis = definition.LinkAxis is null ? baseline.LinkAxis : MergeMotionText(definition.LinkAxis, null, true)?.ToUpperInvariant(),
+            LinkHasPriority = definition.LinkHasPriority ?? baseline.LinkHasPriority,
             MotionProvider = MergeMotionText(definition.MotionProvider, baseline.MotionProvider, authoritativeMotion),
             MotionProviderWithoutScript = definition.MotionProviderWithoutScript
                 ?? (authoritativeMotion ? false : baseline.MotionProviderWithoutScript),
@@ -490,7 +545,10 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
             configuration.Playback.MotionCurveInterpolation.ToString(),
             configuration.Playback.MotionCurvePoints,
             configuration.Playback.MotionLoopKeyframes?.Select(point => new MotionKeyframe(point.Position, point.Value)).ToArray(),
-            configuration.Playback.MotionLoopInterpolation.ToString());
+            configuration.Playback.MotionLoopInterpolation.ToString(), configuration.Playback.LinkHasPriority,
+            configuration.Playback.SmartLimitInputAxis, configuration.Playback.SmartLimitMode,
+            configuration.Playback.SmartLimitTarget, configuration.Playback.SmartLimitPoints,
+            configuration.Playback.AutoHomeInsideScript);
 
     private static DeviceAxisDefinition ToDefinition(AxisConfiguration configuration)
         => new(configuration.Axis, configuration.Minimum, configuration.Maximum,
@@ -513,7 +571,10 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
             configuration.Playback.MotionCurveInterpolation.ToString(),
             configuration.Playback.MotionCurvePoints,
             configuration.Playback.MotionLoopKeyframes?.Select(point => new MotionKeyframe(point.Position, point.Value)).ToArray(),
-            configuration.Playback.MotionLoopInterpolation.ToString());
+            configuration.Playback.MotionLoopInterpolation.ToString(), configuration.Playback.LinkHasPriority,
+            configuration.Playback.SmartLimitInputAxis, configuration.Playback.SmartLimitMode,
+            configuration.Playback.SmartLimitTarget, configuration.Playback.SmartLimitPoints,
+            configuration.Playback.AutoHomeInsideScript);
 
     private sealed record AxisSettingsDocument(int SchemaVersion, DeviceAxisDefinition[] Axes);
 
@@ -541,12 +602,18 @@ public sealed class DeviceAxisRegistry : IHostedService, IAsyncDisposable
         bool? MotionProviderWithoutScript = null,
         string? MotionProviderWithAxis = null,
         long? MotionSeed = null,
-    string? MotionPattern = null,
-    double? MotionCurveDuration = null,
-    bool? MotionCurveLooping = null,
-    bool? MotionCurveSyncOnEnd = null,
-    string? MotionCurveInterpolation = null,
-    IReadOnlyList<MotionCurvePoint>? MotionCurvePoints = null,
-    IReadOnlyList<MotionKeyframe>? MotionLoopKeyframes = null,
-    string? MotionLoopInterpolation = null);
+        string? MotionPattern = null,
+        double? MotionCurveDuration = null,
+        bool? MotionCurveLooping = null,
+        bool? MotionCurveSyncOnEnd = null,
+        string? MotionCurveInterpolation = null,
+        IReadOnlyList<MotionCurvePoint>? MotionCurvePoints = null,
+        IReadOnlyList<MotionKeyframe>? MotionLoopKeyframes = null,
+        string? MotionLoopInterpolation = null,
+        bool? LinkHasPriority = null,
+        string? SmartLimitInputAxis = null,
+        string? SmartLimitMode = null,
+        double? SmartLimitTarget = null,
+        IReadOnlyList<SmartLimitPoint>? SmartLimitPoints = null,
+        bool? AutoHomeInsideScript = null);
 }

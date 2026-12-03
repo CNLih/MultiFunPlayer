@@ -7,7 +7,7 @@ namespace MultiFunPlayer.Infrastructure.Output;
 /// the engine. The wrapped sink still owns transport backpressure and errors.
 /// </summary>
 public sealed class RateLimitedOutputSink : IOutputSink, IOutputSinkDiagnostics,
-    IOutputSinkErrorDiagnostics, IOutputSinkFaults, IDisposable, IAsyncDisposable
+    IOutputSinkErrorDiagnostics, IOutputSinkFaults, IOutputSinkQueueDiagnostics, IOutputTimelineControl, IDisposable, IAsyncDisposable
 {
     // PeriodicTimer and NAS/container scheduling can arrive early. Keep the
     // configured rate as the target while avoiding drops caused only by up to
@@ -18,7 +18,13 @@ public sealed class RateLimitedOutputSink : IOutputSink, IOutputSinkDiagnostics,
     private readonly bool _samplingEnabled;
     private readonly TimeSpan _minimumInterval;
     private readonly TimeSpan _samplingTolerance;
-    private TimeSpan? _lastPosition;
+    private readonly bool _integerDecimation;
+    private readonly TimeSpan _idleResetInterval;
+    private readonly TimeProvider _clock;
+    private readonly object _samplingGate = new();
+    private long? _lastAcceptedTimestamp;
+    private long _cadenceEpoch;
+    private TimeSpan _nextDeadline;
     private long _sentFrames;
     private long _droppedFrames;
     private long _failedFrames;
@@ -26,7 +32,8 @@ public sealed class RateLimitedOutputSink : IOutputSink, IOutputSinkDiagnostics,
     private string? _lastError;
     private int _disposed;
 
-    public RateLimitedOutputSink(IOutputSink inner, int updateRateHz, int? sourceRateHz = null)
+    public RateLimitedOutputSink(IOutputSink inner, int updateRateHz, int? sourceRateHz = null,
+        TimeProvider? timeProvider = null)
     {
         _inner = inner ?? throw new ArgumentNullException(nameof(inner));
         if (updateRateHz is < PlaybackRates.MinimumHz or > PlaybackRates.MaximumHz)
@@ -40,14 +47,27 @@ public sealed class RateLimitedOutputSink : IOutputSink, IOutputSinkDiagnostics,
         UpdateRateHz = updateRateHz;
         _samplingEnabled = sourceRateHz is null || updateRateHz < sourceRateHz;
         _minimumInterval = TimeSpan.FromSeconds(1d / updateRateHz);
-        _samplingTolerance = TimeSpan.FromTicks(Math.Max(1,
-            (long)(_minimumInterval.Ticks * SamplingToleranceRatio)));
+        // An integer decimator should continue to select the same upstream
+        // slot instead of flipping between adjacent ticks when the actual
+        // source phase straddles a narrow early-admission boundary. Allow
+        // half a source slot only when there is an exact integer ratio.
+        var toleranceTicks = (long)(_minimumInterval.Ticks * SamplingToleranceRatio);
+        if (sourceRateHz is { } upstream)
+        {
+            _integerDecimation = upstream > updateRateHz && upstream % updateRateHz == 0;
+            var halfSlotTicks = TimeSpan.TicksPerSecond / (2L * upstream);
+            toleranceTicks = _integerDecimation ? halfSlotTicks : Math.Min(toleranceTicks, halfSlotTicks);
+        }
+        _samplingTolerance = TimeSpan.FromTicks(Math.Max(1, toleranceTicks));
+        _idleResetInterval = TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMillisecond * 250, _minimumInterval.Ticks * 3));
+        _clock = timeProvider ?? TimeProvider.System;
     }
 
     public int UpdateRateHz { get; }
 
     public long SentFrames => Interlocked.Read(ref _sentFrames);
     public long DroppedFrames => Interlocked.Read(ref _droppedFrames);
+    public long SupersededFrames => (_inner as IOutputSinkQueueDiagnostics)?.SupersededFrames ?? 0;
     public long FailedFrames => Interlocked.Read(ref _failedFrames);
     public DateTimeOffset? LastSentAtUtc
     {
@@ -62,28 +82,72 @@ public sealed class RateLimitedOutputSink : IOutputSink, IOutputSinkDiagnostics,
 
     public event Action<Exception>? Faulted;
 
-    public void Publish(OutputFrame frame)
+    public void Publish(OutputFrame frame) => PublishCore(frame, isExplicitPose: false);
+
+    /// <summary>Always forward a deliberate override and preserve its requested time field.</summary>
+    public void PublishPose(OutputFrame frame) => PublishCore(frame, isExplicitPose: true);
+
+    private void PublishCore(OutputFrame frame, bool isExplicitPose)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(frame);
-        if (_samplingEnabled
-            && _lastPosition is { } previous
-            && frame.Position >= previous
-            && frame.Position - previous < _minimumInterval - _samplingTolerance)
+        if (isExplicitPose)
+            frame = frame with { StartsNewTimeline = true };
+        if (!_samplingEnabled)
         {
-            Interlocked.Increment(ref _droppedFrames);
+            // Matching-rate targets are already scheduled by the producer.
+            // Keep their original elapsed time and their existing formatting.
+            Forward(frame.IntervalMilliseconds.HasValue
+                ? frame : frame with { IntervalMilliseconds = _minimumInterval.TotalMilliseconds });
             return;
         }
 
+        lock (_samplingGate)
+        {
+            var now = _clock.GetTimestamp();
+            var elapsed = _lastAcceptedTimestamp is { } last ? _clock.GetElapsedTime(last, now) : TimeSpan.Zero;
+            var rebase = _lastAcceptedTimestamp is null || frame.StartsNewTimeline || elapsed > _idleResetInterval;
+            var phase = rebase ? TimeSpan.Zero : _clock.GetElapsedTime(_cadenceEpoch, now);
+            if (!rebase && (phase < _nextDeadline - _samplingTolerance
+                || (_integerDecimation && elapsed < _minimumInterval - _samplingTolerance)))
+            {
+                Interlocked.Increment(ref _droppedFrames);
+                return;
+            }
+
+            // The command describes the elapsed target cadence, not the
+            // latest source step or the advance of the media playhead.
+            var interval = rebase || elapsed <= TimeSpan.Zero ? _minimumInterval : elapsed;
+            Forward(isExplicitPose && frame.IntervalMilliseconds.HasValue
+                ? frame : frame with { IntervalMilliseconds = interval.TotalMilliseconds });
+            _lastAcceptedTimestamp = now;
+            if (rebase)
+            {
+                _cadenceEpoch = now;
+                _nextDeadline = _minimumInterval;
+            }
+            else
+            {
+                // Advance the fixed phase, skipping any missed deadlines.
+                // Do not catch up by sending several commands at once.
+                // If the frame already qualifies for a newer deadline,
+                // consume that slot too; a missed deadline cannot turn into
+                // a second immediate send when the next source frame arrives.
+                var admittedPhase = _integerDecimation ? phase + _samplingTolerance : phase;
+                var lateTicks = Math.Max(0, (admittedPhase - _nextDeadline).Ticks);
+                var steps = lateTicks / _minimumInterval.Ticks + 1;
+                _nextDeadline += TimeSpan.FromTicks(steps * _minimumInterval.Ticks);
+            }
+        }
+    }
+
+    private void Forward(OutputFrame frame)
+    {
         try
         {
-            var intervalMs = frame.IntervalMilliseconds ?? (1000.0 / UpdateRateHz);
-            var frameWithInterval = frame.IntervalMilliseconds.HasValue
-                ? frame
-                : new OutputFrame(frame.Position, frame.Values, intervalMs);
-            _inner.Publish(frameWithInterval);
+            _inner.Publish(frame);
             Interlocked.Increment(ref _sentFrames);
-            Interlocked.Exchange(ref _lastSentAtUtcTicks, DateTimeOffset.UtcNow.Ticks);
+            Interlocked.Exchange(ref _lastSentAtUtcTicks, _clock.GetUtcNow().UtcTicks);
             Volatile.Write(ref _lastError, null);
         }
         catch (Exception exception)
@@ -91,7 +155,17 @@ public sealed class RateLimitedOutputSink : IOutputSink, IOutputSinkDiagnostics,
             RecordFailure(exception);
             throw;
         }
-        _lastPosition = frame.Position;
+    }
+
+    public void InvalidateTimeline()
+    {
+        lock (_samplingGate)
+        {
+            // A fresh paused sample can return at the exact same media position.
+            _lastAcceptedTimestamp = null;
+            if (_inner is IOutputTimelineControl timeline)
+                timeline.InvalidateTimeline();
+        }
     }
 
     public void Dispose()

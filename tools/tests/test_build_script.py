@@ -77,6 +77,33 @@ class BuildScriptTests(unittest.TestCase):
         self.assertIn("--platform arm", fnos.stdout)
         self.assertIn("validate-fpk.sh", fnos.stdout)
 
+    def test_linux_package_uses_the_same_rid_and_self_contained_setting_for_restore_and_publish(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('dotnet', 'npm', 'node'):
+                tool = root / name
+                tool.write_text('#!/bin/sh\nexit 0\n')
+                tool.chmod(0o755)
+            result = self.run_script('package', 'server', 'linux-arm64', '--framework-dependent',
+                                     '--output-dir', str(root / 'package'),
+                                     extra_env={'MFP_DOTNET': str(root / 'dotnet'), 'MFP_NPM': str(root / 'npm')})
+        self.assertEqual(0, result.returncode, result.stderr)
+        restore = next(line for line in result.stdout.splitlines() if ' restore ' in line)
+        publish = next(line for line in result.stdout.splitlines() if ' publish ' in line)
+        self.assertIn('--locked-mode', restore)
+        self.assertIn('--property:RuntimeIdentifier=linux-arm64', restore)
+        self.assertIn('--property:SelfContained=false', restore)
+        self.assertIn('--property:RuntimeIdentifier=linux-arm64', publish)
+        self.assertIn('--self-contained false', publish)
+
+    def test_fnOS_build_validates_requested_digest_as_well_as_platform(self):
+        image = 'registry.invalid/mfp@sha256:' + 'a' * 64
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_script('package', 'fnos', 'x86', '--image', image, '--output-dir', directory)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn(f'--image {image}', result.stdout)
+        self.assertIn(f'x86 {image}', result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,9 @@
-import { createMockStore, createRemoteStore, formatTime, statusLabel, type AppState, type DeviceAxisSetting, type MediaSourceInput, type OutputTargetInput, type Route, type RuntimeSourceRoute, type ScriptMatchMode, type ScriptResource, type Status, type StoreChange } from './store';
-import { ApiError, MfpApiClient, type ApiMediaServerDiscovery } from './api';
+import { createMockStore, createRemoteStore, formatTime, statusLabel, type AppState, type DeviceAxisSetting, type MediaSource, type MediaSourceInput, type OutputTargetInput, type Route, type RuntimeSourceRoute, type ScriptMatchMode, type ScriptResource, type Status, type StoreChange } from './store';
+import { ApiError, MfpApiClient, type ApiMediaServerDiscovery, type RouteNavigationRequest, type TCodeAxes } from './api';
 import { authorizeFnosScriptFolder, clearPendingFnosScriptAuthorization, consumeFnosAuthorizationCallback, fnosPendingAuthorizationKey, hasPendingFnosScriptAuthorization, openFnosAppSettings } from './fnos';
 import { destroyOsrAxisPreview, modeledAxisNames, mountOsrAxisPreview, updateOsrAxisPreview, type ModeledAxisName } from './osr-axis-preview';
 import { t, getLanguage, setLanguage } from './locales';
+import { createRouteSegmentControls } from './route-segment';
 import './styles.css';
 
 const app = document.querySelector<HTMLDivElement>('#app');
@@ -13,6 +14,8 @@ const explicitDemo = new URLSearchParams(window.location.search).get('demo') ===
 const demoStore = createMockStore();
 const apiClient = new MfpApiClient();
 let store = demoStore;
+const routeSegments = createRouteSegmentControls(appRoot, apiClient, () => store.getState(),
+  message => showToast(message, 'error'), status => store.acceptInternalClockStatus(status));
 let unsubscribeStore: () => void = () => {};
 let renderedRoute: Route | null = null;
 let statusRenderTimer: number | undefined;
@@ -580,6 +583,7 @@ function render(state: AppState, change: StoreChange = 'full') {
   if (!main) return;
   if (change === 'status' && renderedRoute === state.route) {
     updateStatusBindings(state);
+    routeSegments.update();
     return;
   }
   stopAxisPreviewAnimations();
@@ -587,6 +591,7 @@ function render(state: AppState, change: StoreChange = 'full') {
   main.innerHTML = renderRoute(state);
   renderedRoute = state.route;
   prepareRouteControls(main);
+  routeSegments.update();
 }
 
 function pageHeading(eyebrow: string, title: string, description: string, actions = ''): string {
@@ -651,6 +656,63 @@ function renderRuntimeRouter(state: AppState): string {
   return `<section class="runtime-routing" aria-labelledby="runtime-routing-title"><div class="panel-heading"><div><p class="eyebrow">Signal routing</p><h2 id="runtime-routing-title">Source to output</h2></div><span class="result-count">${connectionCount} connections</span></div><div class="runtime-router panel" data-runtime-router><svg class="router-wires" data-router-wires aria-hidden="true"></svg><div class="router-column"><div class="router-column-title"><span>Sources</span><small>${state.media.length}</small></div><div class="router-list">${sourceRows}</div></div><div class="router-column router-column-output"><div class="router-column-title"><span>Outputs</span><small>${state.outputs.length}</small></div><div class="router-list">${outputRows}</div></div></div></section>`;
 }
 
+const pendingRouteNavigation = new Set<string>();
+const routeNavigationActions = ['script-start', 'bookmark-name', 'bookmark-index', 'bookmark-next', 'bookmark-previous',
+  'chapter-name', 'chapter-index', 'chapter-next', 'chapter-previous'] as const;
+
+function canNavigateRoute(state: AppState, source: MediaSource, route?: RuntimeSourceRoute): boolean {
+  return state.mode === 'server' && state.routeNavigationSupported === true && !!route?.scriptId
+    && source.status === 'online' && (source.kind.toLowerCase() === 'internal'
+      ? state.internalNavigationClockLoaded === true : !!source.mediaState && source.mediaState.durationSeconds > 0 && source.controls.canSeek);
+}
+
+function renderRouteNavigation(state: AppState, source: MediaSource, route: RuntimeSourceRoute): string {
+  if (!state.routeNavigationSupported) return '';
+  const options = routeNavigationActions.map(action => `<option value="${action}">${t(`routeNavigation.actions.${action}`)}</option>`).join('');
+  return `<details class="route-navigation"><summary>${t('routeNavigation.title')}</summary>
+    <form data-runtime-navigation="${escapeHtml(source.id)}" data-navigation-script="${escapeHtml(route.scriptId ?? '')}">
+      <p data-navigation-unavailable ${canNavigateRoute(state, source, route) ? 'hidden' : ''}>${t('routeNavigation.unavailable')}</p>
+      <fieldset ${canNavigateRoute(state, source, route) && !pendingRouteNavigation.has(source.id) ? '' : 'disabled'}>
+        <label>${t('routeNavigation.action')}<select name="action" data-navigation-action>${options}</select></label>
+        <label data-navigation-field="name" hidden>${t('routeNavigation.name')}<input name="name" maxlength="256" disabled /></label>
+        <label data-navigation-field="index" hidden>${t('routeNavigation.index')}<input name="index" type="number" min="0" max="2147483647" step="1" disabled /></label>
+        <label data-navigation-field="offset">${t('routeNavigation.offset')}<input name="offset" type="number" min="-86400" max="86400" step="any" value="0" /></label>
+        <label data-navigation-field="before" class="toggle-option"><input name="before" type="checkbox" />${t('routeNavigation.onlyWhenBefore')}</label>
+        <button type="submit" class="button button-secondary">${t('routeNavigation.go')}</button>
+      </fieldset>
+    </form></details>`;
+}
+
+function synchronizeNavigationFields(form: HTMLFormElement): void {
+  const action = (form.elements.namedItem('action') as HTMLSelectElement).value;
+  const active = { name: action.endsWith('-name'), index: action.endsWith('-index'),
+    offset: action === 'script-start', before: action === 'script-start' };
+  for (const [field, visible] of Object.entries(active)) {
+    const label = form.querySelector<HTMLElement>(`[data-navigation-field="${field}"]`);
+    const input = label?.querySelector('input');
+    if (label && input) {
+      label.hidden = !visible;
+      input.disabled = !visible;
+      input.required = visible && (field === 'name' || field === 'index');
+    }
+  }
+}
+
+function updateNavigationAvailability(form: HTMLFormElement, state: AppState, source: MediaSource): void {
+  const route = state.runtimeRoutes.find(item => item.sourceId === source.id);
+  const script = route?.scriptId ?? '';
+  if (form.dataset.navigationScript !== script) {
+    form.reset(); // Clear selectors entered for a replaced/detached script.
+    form.dataset.navigationScript = script;
+    synchronizeNavigationFields(form);
+  }
+  const available = canNavigateRoute(state, source, route);
+  const fieldset = form.querySelector('fieldset');
+  if (fieldset) fieldset.disabled = !available || pendingRouteNavigation.has(source.id);
+  const hint = form.querySelector<HTMLElement>('[data-navigation-unavailable]');
+  if (hint) hint.hidden = available;
+}
+
 function renderRoutedPlayback(state: AppState): string {
   const routed = state.runtimeRoutes.map((route) => ({
     route,
@@ -669,8 +731,10 @@ function renderRoutedPlayback(state: AppState): string {
       : matchMode === 'fuzzy' ? 'No fuzzy match' : 'No script selected';
     const scriptOptions = state.scripts.map((script) => `<option value="${escapeHtml(script.id)}" ${route.scriptId === script.id ? 'selected' : ''}>${escapeHtml(script.name)}</option>`).join('');
     const matchButtons = (['exact', 'fuzzy', 'manual'] as ScriptMatchMode[]).map((mode) => `<button type="button" class="script-match-button ${matchMode === mode ? 'is-active' : ''}" data-runtime-script-match="${escapeHtml(source.id)}" data-script-match-mode="${mode}">${mode[0].toUpperCase()}${mode.slice(1)}</button>`).join('');
+    const detachedAxesControl = route.scriptMatchMode === 'manual' && route.scriptId
+      ? `<details><summary>Detach axis scripts</summary><small>Detached axes follow their auto-home settings until the script changes.</small>${state.deviceAxes.map(({ axis }) => `<label class="toggle-option"><input type="checkbox" data-runtime-detach-source="${escapeHtml(source.id)}" data-runtime-detach-axis="${escapeHtml(axis)}"${route.detachedScriptAxes?.includes(axis) ? ' checked' : ''} /><span>${escapeHtml(axis)}</span></label>`).join('')}</details>` : '';
     const speedOptions = [0.5, 0.75, 1, 1.25, 1.5, 2].map((speed) => `<option value="${speed}" ${Math.abs((media?.playbackSpeed ?? 1) - speed) < 0.001 ? 'selected' : ''}>${speed}x</option>`).join('');
-    return `<article class="routed-playback panel" data-runtime-playback="${escapeHtml(source.id)}"><div class="routed-playback-heading"><div><div class="section-kicker"><span class="status-dot ${statusClass(source.status)}" data-runtime-source-status aria-hidden="true"></span>${escapeHtml(source.kind)}</div><h2>${escapeHtml(source.name)}</h2><p data-runtime-media-path>${escapeHtml(media?.path ?? source.endpoint)}</p></div><div class="routed-output-badges">${outputBadges}</div></div><div class="routed-script-binding"><div class="routed-script-binding-heading"><span>Script</span><div class="script-match-modes" role="group" aria-label="${escapeHtml(source.name)} script matching mode">${matchButtons}</div></div><div class="routed-script-fields"><label><span class="sr-only">Search scripts for ${escapeHtml(source.name)}</span><input type="search" data-runtime-script-search="${escapeHtml(source.id)}" placeholder="Search scripts" autocomplete="off" /></label><label><span class="sr-only">Script for ${escapeHtml(source.name)}</span><select data-runtime-source-script="${escapeHtml(source.id)}"><option value="">${escapeHtml(emptyScriptLabel)}</option>${scriptOptions}</select></label></div></div><div class="routed-progress"><input type="range" min="0" max="${Math.max(0.1, duration)}" step="0.1" value="${position}" data-runtime-source-seek="${escapeHtml(source.id)}" aria-label="${escapeHtml(source.name)} playback position" ${!available || !source.controls.canSeek ? 'disabled' : ''}/><div><span data-runtime-source-position>${formatTime(position)}</span><span data-runtime-source-duration>${duration > 0 ? formatTime(duration) : '--:--'}</span></div></div><div class="routed-controls"><button class="button button-primary" type="button" data-runtime-source-toggle="${escapeHtml(source.id)}" ${!available || !source.controls.canPlayPause ? 'disabled' : ''}>${media?.playing ? 'Pause' : 'Play'}</button><label class="compact-select"><span>Speed</span><select data-runtime-source-speed="${escapeHtml(source.id)}" ${!available || !source.controls.canSetPlaybackSpeed ? 'disabled' : ''}>${speedOptions}</select></label><label class="toggle-option"><input type="checkbox" data-runtime-source-loop="${escapeHtml(source.id)}" ${route.loopEnabled ? 'checked' : ''} ${!source.controls.canLoop ? 'disabled' : ''}/><span>Loop</span></label></div></article>`;
+    return `<article class="routed-playback panel" data-runtime-playback="${escapeHtml(source.id)}"><div class="routed-playback-heading"><div><div class="section-kicker"><span class="status-dot ${statusClass(source.status)}" data-runtime-source-status aria-hidden="true"></span>${escapeHtml(source.kind)}</div><h2>${escapeHtml(source.name)}</h2><p data-runtime-media-path>${escapeHtml(media?.path ?? source.endpoint)}</p></div><div class="routed-output-badges">${outputBadges}</div></div><div class="routed-script-binding"><div class="routed-script-binding-heading"><span>Script</span><div class="script-match-modes" role="group" aria-label="${escapeHtml(source.name)} script matching mode">${matchButtons}</div></div><div class="routed-script-fields"><label><span class="sr-only">Search scripts for ${escapeHtml(source.name)}</span><input type="search" data-runtime-script-search="${escapeHtml(source.id)}" placeholder="Search scripts" autocomplete="off" /></label><label><span class="sr-only">Script for ${escapeHtml(source.name)}</span><select data-runtime-source-script="${escapeHtml(source.id)}"><option value="">${escapeHtml(emptyScriptLabel)}</option>${scriptOptions}</select></label></div>${route.scriptMatchMode === 'global' ? '' : `<label class="toggle-option"><input type="checkbox" data-runtime-source-script-sync="${escapeHtml(source.id)}" ${route.syncOnScriptResourceChanged !== false ? 'checked' : ''} /><span>Smooth script changes</span></label>`}${detachedAxesControl}</div><div class="routed-progress"><input type="range" min="0" max="${Math.max(0.1, duration)}" step="0.1" value="${position}" data-runtime-source-seek="${escapeHtml(source.id)}" aria-label="${escapeHtml(source.name)} playback position" ${!available || !source.controls.canSeek ? 'disabled' : ''}/><div><span data-runtime-source-position>${formatTime(position)}</span><span data-runtime-source-duration>${duration > 0 ? formatTime(duration) : '--:--'}</span></div></div><div class="routed-controls"><button class="button button-primary" type="button" data-runtime-source-toggle="${escapeHtml(source.id)}" ${!available || !source.controls.canPlayPause ? 'disabled' : ''}>${media?.playing ? 'Pause' : 'Play'}</button><label class="compact-select"><span>Speed</span><select data-runtime-source-speed="${escapeHtml(source.id)}" ${!available || !source.controls.canSetPlaybackSpeed ? 'disabled' : ''}>${speedOptions}</select></label><label class="toggle-option"><input type="checkbox" data-runtime-source-loop="${escapeHtml(source.id)}" ${route.loopEnabled ? 'checked' : ''} ${!source.controls.canLoop ? 'disabled' : ''}/><span>Loop</span></label></div>${renderRouteNavigation(state, source, route)}${routeSegments.render(state, source)}</article>`;
   }).join('');
   return `<section class="routed-playback-section" aria-labelledby="routed-playback-title"><div class="panel-heading"><div><p class="eyebrow">Playing</p><h2 id="routed-playback-title">Routed sessions</h2></div><span class="result-count">${routed.length} active sources</span></div><div class="routed-playback-list">${controls || '<div class="empty-state panel">No routed sources.</div>'}</div></section>`;
 }
@@ -972,6 +1036,8 @@ function updateStatusBindings(state: AppState) {
         speed.disabled = !available || !source.controls.canSetPlaybackSpeed;
         if (document.activeElement !== speed) speed.value = String(media?.playbackSpeed ?? 1);
       }
+      const navigation = control.querySelector<HTMLFormElement>('[data-runtime-navigation]');
+      if (navigation) updateNavigationAvailability(navigation, state, source);
       const scriptSelect = control.querySelector<HTMLSelectElement>(`[data-runtime-source-script="${source.id}"]`);
       if (scriptSelect && document.activeElement !== scriptSelect) {
         const route = state.runtimeRoutes.find((item) => item.sourceId === source.id);
@@ -1053,15 +1119,31 @@ function updateStatusBindings(state: AppState) {
   }
 }
 
+const tcodeProtocols = ['tcp', 'udp', 'websocket', 'serial', 'file'];
+
+function outputTCodeAxesForm(): string {
+  return `<details data-output-field="tcode"><summary>TCode axis and output options</summary>
+    <label for="output-update-type" data-output-field="tcp-update">TCP update mode <select id="output-update-type" name="updateType"><option value="">Fixed rate</option><option value="PolledUpdate">Polled keyframe events</option></select></label>
+    <p class="form-hint" data-output-field="polled" hidden>Polled TCP sends timed keyframe events, not periodic poses. Assign this output to a runtime route with a named script. Global playback and manual device poses will not send to this output.</p>
+    <label for="output-tcode-precision">Position digits <input id="output-tcode-precision" name="tcodeOutputPrecision" type="number" min="1" max="8" step="1" placeholder="Device default" /></label>
+    <p class="form-hint">Leave blank to keep the existing device format. Use 3 for TCode-0.2 or 4 for TCode-0.3.</p>
+    <label class="toggle-option" data-output-field="fixed"><input type="checkbox" name="sendDirtyValuesOnly" /><span>Send only changed axis positions</span></label>
+    <label class="toggle-option" data-output-field="fixed"><input type="checkbox" name="offloadElapsedTime" /><span>Omit TCode timing field</span></label>
+    <label for="output-tcode-axes">Per-target axis overrides (JSON)</label>
+    <textarea id="output-tcode-axes" name="tcodeAxes" rows="4" spellcheck="false" aria-describedby="output-tcode-axes-help"></textarea>
+    <p id="output-tcode-axes-help" class="form-hint">Example: <code>{"L0":{"minimum":0.2,"maximum":0.8},"R0":{"enabled":false}}</code>. Unlisted axes keep their current behavior. Clear the field to remove overrides.</p>
+  </details>`;
+}
+
 function renderOutputs(state: AppState): string {
   return `${pageHeading('Devices', 'Output targets', 'Keep protocol connections visible, bounded, and easy to recover.', '<button class="button button-primary" data-action="focus-output-form">Add target</button>')}
     <div class="notice notice-info"><strong>Bounded transports.</strong><span>TCP, UDP, WebSocket, file, serial, The Handy, and Buttplug targets use the server transport registry.</span></div>
     ${renderOutputForm()}
-    <section class="panel table-panel" aria-labelledby="targets-title"><div class="panel-heading"><div><p class="eyebrow">Configured targets</p><h2 id="targets-title">All outputs</h2></div><span class="result-count">${state.outputs.length} targets</span></div><div class="responsive-table"><table><thead><tr><th scope="col">Target</th><th scope="col">Protocol</th><th scope="col">Status</th><th scope="col">Rate</th><th scope="col">Diagnostics</th><th scope="col">Last send</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${state.outputs.length === 0 ? '<tr><td colspan="7">No output targets configured.</td></tr>' : state.outputs.map((output) => `<tr><td><strong>${escapeHtml(output.name)}</strong><span class="table-subtext">${escapeHtml(output.endpoint)} · ${escapeHtml(displayAxis(output.sourceAxis))}</span>${output.error ? `<span class="table-subtext resource-error">${escapeHtml(output.error)}</span>` : ''}</td><td>${escapeHtml(output.protocol)}</td><td><span class="status-badge ${statusClass(output.status)}">${statusDot(output.status)}${statusLabel(output.status)}</span></td><td><span class="rate-value">${output.rate} Hz</span></td><td><span class="table-subtext">${output.sentFrames.toLocaleString()} sent / ${output.coalescedFrames.toLocaleString()} coalesced</span><span class="table-subtext">${output.failedFrames.toLocaleString()} failed / ${output.reconnects.toLocaleString()} reconnects</span></td><td>${escapeHtml(output.lastSentAt)}</td><td><div class="resource-actions"><button class="button button-secondary" data-output-retest="${escapeHtml(output.id)}">Test</button><button class="button button-secondary" data-output-toggle="${escapeHtml(output.id)}">${output.status === 'online' ? 'Disconnect' : 'Connect'}</button><button class="button button-secondary" data-output-edit="${escapeHtml(output.id)}">Edit</button><button class="button button-danger" data-output-delete="${escapeHtml(output.id)}">Delete</button></div></td></tr>`).join('')}</tbody></table></div></section>`;
+    <section class="panel table-panel" aria-labelledby="targets-title"><div class="panel-heading"><div><p class="eyebrow">Configured targets</p><h2 id="targets-title">All outputs</h2></div><span class="result-count">${state.outputs.length} targets</span></div><div class="responsive-table"><table><thead><tr><th scope="col">Target</th><th scope="col">Protocol</th><th scope="col">Status</th><th scope="col">Rate</th><th scope="col">Diagnostics</th><th scope="col">Last send</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${state.outputs.length === 0 ? '<tr><td colspan="7">No output targets configured.</td></tr>' : state.outputs.map((output) => `<tr><td><strong>${escapeHtml(output.name)}</strong><span class="table-subtext">${escapeHtml(output.endpoint)} · ${escapeHtml(displayAxis(output.sourceAxis))}</span>${output.error ? `<span class="table-subtext resource-error">${escapeHtml(output.error)}</span>` : ''}</td><td>${escapeHtml(output.protocol)}</td><td><span class="status-badge ${statusClass(output.status)}">${statusDot(output.status)}${statusLabel(output.status)}</span></td><td><span class="rate-value">${output.updateType?.toLowerCase() === 'polledupdate' ? 'Polled' : `${output.rate} Hz`}</span></td><td><span class="table-subtext">${output.sentFrames.toLocaleString()} sent / ${output.coalescedFrames.toLocaleString()} coalesced</span><span class="table-subtext">${output.failedFrames.toLocaleString()} failed / ${output.reconnects.toLocaleString()} reconnects</span>${output.supersededFrames ? `<span class="table-subtext">${output.supersededFrames.toLocaleString()} stale frames skipped</span>` : ''}</td><td>${escapeHtml(output.lastSentAt)}</td><td><div class="resource-actions"><button class="button button-secondary" data-output-retest="${escapeHtml(output.id)}">Test</button><button class="button button-secondary" data-output-toggle="${escapeHtml(output.id)}">${output.status === 'online' ? 'Disconnect' : 'Connect'}</button><button class="button button-secondary" data-output-edit="${escapeHtml(output.id)}">Edit</button><button class="button button-danger" data-output-delete="${escapeHtml(output.id)}">Delete</button></div></td></tr>`).join('')}</tbody></table></div></section>`;
 }
 
 function renderOutputForm(): string {
-  return `<form class="resource-form panel" data-resource-form="output"><input type="hidden" name="id" /><div class="panel-heading"><div><p class="eyebrow">New device</p><h2>Register output target</h2></div><span class="result-count">Persisted on server</span></div><div class="resource-form-grid"><label for="output-name">Name <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-name" name="name" placeholder="Generated from protocol" /></label><label for="output-protocol">Protocol<select id="output-protocol" name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="websocket">WebSocket</option><option value="file">File</option><option value="serial">Serial</option><option value="the-handy">The Handy</option><option value="buttplug">Buttplug.io</option></select></label><label for="output-endpoint">Endpoint<input id="output-endpoint" name="endpoint" required placeholder="Select a protocol to fill its default" /></label><label for="output-source-axis">Source axis <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-source-axis" name="sourceAxis" pattern="[a-zA-Z0-9_-]*" placeholder="all (empty = all axes)" /></label><label for="output-rate">Update rate <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-rate" name="rate" type="number" min="1" max="333" step="1" value="100" /></label><label for="output-device-name" data-output-field="buttplug">Buttplug device name <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-device-name" name="deviceName" maxlength="256" placeholder="First discovered device" /></label><label for="output-device-index" data-output-field="buttplug">Buttplug device index <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-device-index" name="deviceIndex" type="number" min="0" step="1" placeholder="Auto-select" /></label><label for="output-actuator-type" data-output-field="buttplug">Buttplug actuator <span class="optional-marker" aria-hidden="true">Optional</span><select id="output-actuator-type" name="actuatorType"><option value="Vibrate">Vibrate</option><option value="Oscillate">Oscillate</option><option value="Constrict">Constrict</option><option value="Inflate">Inflate</option><option value="Linear">Linear</option><option value="Rotate">Rotate</option></select></label><label for="output-actuator-index" data-output-field="buttplug">Actuator index <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-actuator-index" name="actuatorIndex" type="number" min="0" step="1" value="0" /></label><label for="output-duration" data-output-field="buttplug">Linear duration <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-duration" name="durationMilliseconds" type="number" min="1" max="60000" step="1" value="50" /></label></div><div class="form-assist"><button class="button button-secondary" type="button" data-action="discover-output">Scan devices</button><button class="button button-secondary" type="button" data-action="test-output-draft">Test connection</button><a class="form-help-link" data-handy-key-help href="https://www.handyfeeling.com/" target="_blank" rel="noopener noreferrer" hidden>Get connection key</a></div><div class="discovery-results" data-discovery-results="output" aria-live="polite" hidden></div><p class="form-hint">Serial scans stable Linux device paths. Buttplug scans through the selected WebSocket server. Other protocols use their common default endpoint and a direct connection test.</p><div class="resource-form-options"><label><input type="checkbox" name="enabled" checked /> Enabled</label><label><input type="checkbox" name="autoConnect" checked /> Connect on startup</label><button class="button button-primary" type="submit">Create target</button><button class="button button-secondary" type="button" data-resource-cancel="output">Cancel</button></div></form>`;
+  return `<form class="resource-form panel" data-resource-form="output"><input type="hidden" name="id" /><div class="panel-heading"><div><p class="eyebrow">New device</p><h2>Register output target</h2></div><span class="result-count">Persisted on server</span></div><div class="resource-form-grid"><label for="output-name">Name <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-name" name="name" placeholder="Generated from protocol" /></label><label for="output-protocol">Protocol<select id="output-protocol" name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="websocket">WebSocket</option><option value="file">File</option><option value="serial">Serial</option><option value="the-handy">The Handy</option><option value="buttplug">Buttplug.io</option></select></label><label for="output-endpoint">Endpoint<input id="output-endpoint" name="endpoint" required placeholder="Select a protocol to fill its default" /></label><label for="output-source-axis">Source axis <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-source-axis" name="sourceAxis" pattern="[a-zA-Z0-9_-]*" placeholder="all (empty = all axes)" /></label><label for="output-rate">Update rate <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-rate" name="rate" type="number" min="1" max="333" step="1" value="100" /></label><label for="output-device-name" data-output-field="buttplug">Buttplug device name <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-device-name" name="deviceName" maxlength="256" placeholder="First discovered device" /></label><label for="output-device-index" data-output-field="buttplug">Buttplug device index <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-device-index" name="deviceIndex" type="number" min="0" step="1" placeholder="Auto-select" /></label><label for="output-actuator-type" data-output-field="buttplug">Buttplug actuator <span class="optional-marker" aria-hidden="true">Optional</span><select id="output-actuator-type" name="actuatorType"><option value="Vibrate">Vibrate</option><option value="Oscillate">Oscillate</option><option value="Constrict">Constrict</option><option value="Inflate">Inflate</option><option value="Linear">Linear</option><option value="Rotate">Rotate</option></select></label><label for="output-actuator-index" data-output-field="buttplug">Actuator index <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-actuator-index" name="actuatorIndex" type="number" min="0" step="1" value="0" /></label><label for="output-duration" data-output-field="buttplug">Linear duration <span class="optional-marker" aria-hidden="true">Optional</span><input id="output-duration" name="durationMilliseconds" type="number" min="1" max="60000" step="1" value="50" /></label></div>${outputTCodeAxesForm()}<div class="form-assist"><button class="button button-secondary" type="button" data-action="discover-output">Scan devices</button><button class="button button-secondary" type="button" data-action="test-output-draft">Test connection</button><a class="form-help-link" data-handy-key-help href="https://www.handyfeeling.com/" target="_blank" rel="noopener noreferrer" hidden>Get connection key</a></div><div class="discovery-results" data-discovery-results="output" aria-live="polite" hidden></div><p class="form-hint">Serial scans stable Linux device paths. Buttplug scans through the selected WebSocket server. Other protocols use their common default endpoint and a direct connection test.</p><div class="resource-form-options"><label><input type="checkbox" name="enabled" checked /> Enabled</label><label><input type="checkbox" name="autoConnect" checked /> Connect on startup</label><button class="button button-primary" type="submit">Create target</button><button class="button button-secondary" type="button" data-resource-cancel="output">Cancel</button></div></form>`;
 }
 
 function renderDeviceSettings(state: AppState): string {
@@ -1072,10 +1154,26 @@ function renderDeviceSettings(state: AppState): string {
     ${renderServerSettings(state)}${renderCalibrationWizardModal()}`;
 }
 
+const defaultSmartLimitCurve = '25:100, 90:0';
+
+const defaultAutoHomeTarget = (axis: string) => /^[VA]/.test(axis) ? 0 : 0.5;
+
+function renderAutoHome(axis: DeviceAxisSetting): string {
+  return `<details><summary>Auto-home</summary><label><input data-axis-field="autoHomeEnabled" type="checkbox"${axis.autoHomeEnabled ? ' checked' : ''} /> Enable</label><label><input data-axis-field="autoHomeInsideScript" type="checkbox"${axis.autoHomeInsideScript ? ' checked' : ''} /> Allow during playback inside script</label><label>Delay (s) <input data-axis-field="autoHomeDelay" type="number" min="0" max="3600" step="any" required value="${axis.autoHomeDelay ?? 5}" /></label><label>Duration (s) <input data-axis-field="autoHomeDuration" type="number" min="0" max="3600" step="any" required value="${axis.autoHomeDuration ?? 3}" /></label><label>Target position <input data-axis-field="autoHomeTarget" type="number" min="0" max="1" step="any" required value="${axis.autoHomeTarget ?? defaultAutoHomeTarget(axis.axis)}" /></label></details>`;
+}
+
 function renderDeviceAxisForm(axes: DeviceAxisSetting[]): string {
   const interpolationOptions = (selected: string) => ['Linear', 'Pchip', 'Makima', 'Step']
     .map((value) => `<option${value === selected ? ' selected' : ''}>${value}</option>`).join('');
-  const rows = axes.map((axis) => `<tr data-axis-row="${escapeHtml(axis.axis)}"><td><strong>${escapeHtml(axis.axis)}</strong><span class="table-subtext">${escapeHtml(axisFriendlyNames[axis.axis] ?? 'Standard axis')}</span></td><td>${renderDualRange(axis, 'output', axis.minimum, axis.maximum)}</td><td><div class="axis-limit-control"><label class="axis-checkbox"><input data-axis-field="limitEnabled" aria-label="${escapeHtml(axis.axis)} limit enabled" type="checkbox"${axis.limitEnabled ? ' checked' : ''} /> Enable limit</label>${renderDualRange(axis, 'limit', axis.limitMinimum, axis.limitMaximum)}</div></td><td><div class="axis-behavior-control"><select data-axis-field="interpolation" aria-label="${escapeHtml(axis.axis)} interpolation">${interpolationOptions(axis.interpolation)}</select><label class="axis-checkbox"><input data-axis-field="inverted" aria-label="${escapeHtml(axis.axis)} inverted" type="checkbox"${axis.inverted ? ' checked' : ''} /> Reverse direction</label></div></td><td><label class="axis-travel-input"><span class="sr-only">${escapeHtml(axis.axis)} maximum travel</span><input data-axis-field="maximumTravel" aria-label="${escapeHtml(axis.axis)} maximum travel" type="number" min="0.1" max="1000000" step="0.1" value="${axis.maximumTravel ?? ''}" placeholder="Not set" /><span>${axisTravelUnit(axis.axis)}</span></label></td></tr>`).join('');
+  const linkOptions = (axis: DeviceAxisSetting) => '<option value="">No script link</option>' + axes
+    .filter((option) => option.axis !== axis.axis)
+    .map((option) => `<option value="${escapeHtml(option.axis)}"${option.axis === axis.linkAxis ? ' selected' : ''}>${escapeHtml(option.axis)}</option>`).join('');
+  const renderSmartLimit = (axis: DeviceAxisSetting) => {
+    const options = axes.map((input) => `<option value="${escapeHtml(input.axis)}"${input.axis === axis.smartLimitInputAxis ? ' selected' : ''}>${escapeHtml(input.axis)}</option>`).join('');
+    const points = axis.smartLimitPoints?.map(({ x, y }) => `${x}:${y}`).join(', ') ?? defaultSmartLimitCurve;
+    return `<details><summary>Smart limit</summary><label>Input axis <select data-axis-field="smartLimitInputAxis"><option value="">Disabled</option>${options}</select></label><label>Mode <select data-axis-field="smartLimitMode"><option>Value</option><option${axis.smartLimitMode === 'Speed' ? ' selected' : ''}>Speed</option></select></label><label>Target position <input data-axis-field="smartLimitTarget" type="number" min="0" max="1" step="any" required value="${axis.smartLimitTarget ?? 0.5}" /></label><label>Curve (X:Y %, ascending X) <input data-axis-field="smartLimitPoints" type="text" value="${escapeHtml(points)}" placeholder="Empty disables the curve" /></label></details>`;
+  };
+  const rows = axes.map((axis) => `<tr data-axis-row="${escapeHtml(axis.axis)}"><td><strong>${escapeHtml(axis.axis)}</strong><span class="table-subtext">${escapeHtml(axisFriendlyNames[axis.axis] ?? 'Standard axis')}</span></td><td>${renderDualRange(axis, 'output', axis.minimum, axis.maximum)}</td><td><div class="axis-limit-control"><label class="axis-checkbox"><input data-axis-field="limitEnabled" aria-label="${escapeHtml(axis.axis)} limit enabled" type="checkbox"${axis.limitEnabled ? ' checked' : ''} /> Enable limit</label>${renderDualRange(axis, 'limit', axis.limitMinimum, axis.limitMaximum)}</div></td><td><div class="axis-behavior-control"><select data-axis-field="interpolation" aria-label="${escapeHtml(axis.axis)} interpolation">${interpolationOptions(axis.interpolation)}</select><label class="axis-checkbox"><input data-axis-field="inverted" aria-label="${escapeHtml(axis.axis)} inverted" type="checkbox"${axis.inverted ? ' checked' : ''} /> Reverse direction</label><select data-axis-field="linkAxis" aria-label="${escapeHtml(axis.axis)} script link">${linkOptions(axis)}</select><label class="axis-checkbox"><input data-axis-field="linkHasPriority" aria-label="${escapeHtml(axis.axis)} prioritize script link" type="checkbox"${axis.linkHasPriority ? ' checked' : ''} /> Prioritize link</label>${renderAutoHome(axis)}${renderSmartLimit(axis)}</div></td><td><label class="axis-travel-input"><span class="sr-only">${escapeHtml(axis.axis)} maximum travel</span><input data-axis-field="maximumTravel" aria-label="${escapeHtml(axis.axis)} maximum travel" type="number" min="0.1" max="1000000" step="0.1" value="${axis.maximumTravel ?? ''}" placeholder="Not set" /><span>${axisTravelUnit(axis.axis)}</span></label></td></tr>`).join('');
   return `<form class="resource-form panel axis-configuration-form" data-resource-form="axis"><div class="panel-heading"><div><p class="eyebrow">Device configuration</p><h2>Set device axis behavior</h2></div><span class="result-count">${axes.length} fixed axes</span></div><div class="responsive-table axis-config-table"><table><thead><tr><th>Axis</th><th>Output range</th><th>Safety limit</th><th>Curve & direction</th><th>Full travel</th></tr></thead><tbody>${rows}</tbody></table></div><p class="form-hint">Drag both handles to set a range. Full travel is optional device calibration: millimeters for L axes, degrees for R axes, and percent for V/A axes.</p><div class="resource-form-options"><button class="button button-secondary" type="button" data-axis-reset-all>Reset all defaults</button><button class="button button-primary" type="submit">Save axis configuration</button></div></form>`;
 }
 
@@ -1225,6 +1323,22 @@ function synchronizeOutputForm(form: HTMLFormElement, applyDefault: boolean) {
   form.dataset.currentProtocol = protocol;
   form.querySelectorAll<HTMLElement>('[data-output-field="buttplug"]')
     .forEach((field) => { field.hidden = protocol !== 'buttplug'; });
+  form.querySelectorAll<HTMLElement>('[data-output-field="tcode"]')
+    .forEach((field) => { field.hidden = !tcodeProtocols.includes(protocol); });
+  const mode = form.elements.namedItem('updateType') as HTMLSelectElement | null;
+  if (mode) mode.disabled = protocol !== 'tcp';
+  const polled = protocol === 'tcp' && mode?.value === 'PolledUpdate';
+  const rate = form.elements.namedItem('rate') as HTMLInputElement | null;
+  if (rate) rate.disabled = polled;
+  form.querySelectorAll<HTMLElement>('[data-output-field="tcp-update"]')
+    .forEach((field) => { field.hidden = protocol !== 'tcp'; });
+  form.querySelectorAll<HTMLElement>('[data-output-field="polled"]')
+    .forEach((field) => { field.hidden = !polled; });
+  form.querySelectorAll<HTMLElement>('[data-output-field="fixed"]').forEach((field) => {
+    field.hidden = polled;
+    const input = field.querySelector('input');
+    if (input) input.disabled = polled;
+  });
   const discover = form.querySelector<HTMLButtonElement>('[data-action="discover-output"]');
   if (discover) discover.hidden = !['serial', 'buttplug'].includes(protocol);
   const handyHelp = form.querySelector<HTMLAnchorElement>('[data-handy-key-help]');
@@ -1263,14 +1377,30 @@ function readOutputTargetForm(form: HTMLFormElement): OutputTargetInput {
   const values = new FormData(form);
   const value = (name: string): string => String(values.get(name) ?? '').trim();
   const rawDeviceIndex = value('deviceIndex');
+  const protocol = value('protocol');
+  let tcodeAxes: TCodeAxes | null = null;
+  if (tcodeProtocols.includes(protocol) && value('tcodeAxes')) {
+    try {
+      const parsed: unknown = JSON.parse(value('tcodeAxes'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+      tcodeAxes = parsed as TCodeAxes;
+    } catch {
+      throw new Error('TCode axis overrides must be a JSON object.');
+    }
+  }
   return {
     id: value('id'), name: value('name'), protocol: value('protocol'), endpoint: value('endpoint'),
-    sourceAxis: value('sourceAxis') || (['tcp', 'udp', 'websocket', 'serial', 'file'].includes(value('protocol')) ? '' : 'L0'),
+    sourceAxis: value('sourceAxis') || (tcodeProtocols.includes(protocol) ? '' : 'L0'),
     rate: Number(value('rate')) || 100,
     enabled: values.get('enabled') === 'on', autoConnect: values.get('autoConnect') === 'on',
     deviceName: value('deviceName') || null, deviceIndex: rawDeviceIndex ? Number(rawDeviceIndex) : null,
     actuatorType: value('actuatorType') || 'Vibrate', actuatorIndex: Number(value('actuatorIndex')) || 0,
-    durationMilliseconds: Number(value('durationMilliseconds')) || 50,
+    durationMilliseconds: Number(value('durationMilliseconds')) || 50, tcodeAxes,
+    tcodeOutputPrecision: tcodeProtocols.includes(protocol) && value('tcodeOutputPrecision')
+      ? Number(value('tcodeOutputPrecision')) : null,
+    sendDirtyValuesOnly: tcodeProtocols.includes(protocol) && values.get('sendDirtyValuesOnly') === 'on',
+    offloadElapsedTime: tcodeProtocols.includes(protocol) && values.get('offloadElapsedTime') === 'on',
+    updateType: protocol === 'tcp' && value('updateType') === 'PolledUpdate' ? 'PolledUpdate' : null,
   };
 }
 
@@ -1280,7 +1410,9 @@ function outputApiRequest(input: OutputTargetInput) {
     sourceAxis: input.sourceAxis, updateRateHz: input.rate, enabled: input.enabled,
     autoConnect: input.autoConnect, deviceName: input.deviceName, deviceIndex: input.deviceIndex,
     actuatorType: input.actuatorType, actuatorIndex: input.actuatorIndex,
-    durationMilliseconds: input.durationMilliseconds,
+    durationMilliseconds: input.durationMilliseconds, tcodeAxes: input.tcodeAxes,
+    tcodeOutputPrecision: input.tcodeOutputPrecision,
+    sendDirtyValuesOnly: input.sendDirtyValuesOnly, offloadElapsedTime: input.offloadElapsedTime, updateType: input.updateType,
   };
 }
 
@@ -1764,9 +1896,8 @@ function handleClick(event: MouseEvent) {
     syncWizardPose('L0', 0.5);
     if (wizardSave === 'apply') {
       const form = currentAxisForm();
-      if (form) {
-        const inputs = readDeviceAxisForm(form);
-        void store.updateDeviceAxes(inputs)
+      if (form?.reportValidity()) {
+        void Promise.resolve().then(() => store.updateDeviceAxes(readDeviceAxisForm(form, true)))
           .then(() => showToast('Calibrated axis configuration applied & saved!'))
           .catch((err: unknown) => showToast(err instanceof Error ? err.message : 'Calibration save failed', 'error'));
       }
@@ -1989,6 +2120,13 @@ function handleClick(event: MouseEvent) {
       (form.elements.namedItem('actuatorType') as HTMLSelectElement).value = output.actuatorType ?? 'Vibrate';
       (form.elements.namedItem('actuatorIndex') as HTMLInputElement).value = String(output.actuatorIndex ?? 0);
       (form.elements.namedItem('durationMilliseconds') as HTMLInputElement).value = String(output.durationMilliseconds ?? 50);
+      (form.elements.namedItem('tcodeOutputPrecision') as HTMLInputElement).value = output.tcodeOutputPrecision == null
+        ? '' : String(output.tcodeOutputPrecision);
+      (form.elements.namedItem('updateType') as HTMLSelectElement).value = output.updateType?.toLowerCase() === 'polledupdate' ? 'PolledUpdate' : '';
+      (form.elements.namedItem('sendDirtyValuesOnly') as HTMLInputElement).checked = output.sendDirtyValuesOnly ?? false;
+      (form.elements.namedItem('offloadElapsedTime') as HTMLInputElement).checked = output.offloadElapsedTime ?? false;
+      (form.elements.namedItem('tcodeAxes') as HTMLTextAreaElement).value = output.tcodeAxes
+        ? JSON.stringify(output.tcodeAxes, null, 2) : '';
       synchronizeOutputForm(form, false);
       const submit = form.querySelector<HTMLButtonElement>('button[type="submit"]');
       if (submit) submit.textContent = 'Save target';
@@ -2009,10 +2147,26 @@ function handleClick(event: MouseEvent) {
       setValue('limitMinimum', '0');
       setValue('limitMaximum', '1');
       setValue('maximumTravel', '');
+      setValue('linkAxis', '');
+      const existing = store.getState().deviceAxes.find((axis) => axis.axis === row.dataset.axisRow);
+      for (const field of ['autoHomeEnabled', 'autoHomeInsideScript'] as const) {
+        const checkbox = row.querySelector<HTMLInputElement>(`[data-axis-field="${field}"]`);
+        // The calibration reset must not modify a live auto-home motion policy.
+        if (checkbox) checkbox.checked = existing?.[field] ?? false;
+      }
+      setValue('autoHomeDelay', String(existing?.autoHomeDelay ?? 5));
+      setValue('autoHomeDuration', String(existing?.autoHomeDuration ?? 3));
+      setValue('autoHomeTarget', String(existing?.autoHomeTarget ?? defaultAutoHomeTarget(row.dataset.axisRow ?? '')));
+      setValue('smartLimitInputAxis', '');
+      setValue('smartLimitMode', 'Value');
+      setValue('smartLimitTarget', '0.5');
+      setValue('smartLimitPoints', defaultSmartLimitCurve);
       const inverted = row.querySelector<HTMLInputElement>('[data-axis-field="inverted"]');
       const limitEnabled = row.querySelector<HTMLInputElement>('[data-axis-field="limitEnabled"]');
       if (inverted) inverted.checked = false;
       if (limitEnabled) limitEnabled.checked = false;
+      const linkPriority = row.querySelector<HTMLInputElement>('[data-axis-field="linkHasPriority"]');
+      if (linkPriority) linkPriority.checked = false;
       synchronizeAxisRow(row);
     });
     const form = resetAxes.closest<HTMLFormElement>('[data-resource-form="axis"]');
@@ -2142,6 +2296,68 @@ function handleClick(event: MouseEvent) {
 
 async function handleSubmit(event: SubmitEvent) {
   const form = event.target as HTMLFormElement;
+  if (form.hasAttribute('data-route-segment-form')) {
+    event.preventDefault();
+    const action = event.submitter instanceof HTMLButtonElement ? event.submitter.value : 'range';
+    await routeSegments.submit(form, action);
+    return;
+  }
+  if (form.hasAttribute('data-runtime-navigation')) {
+    event.preventDefault();
+    const id = form.dataset.runtimeNavigation ?? '';
+    const state = store.getState();
+    const route = state.runtimeRoutes.find(item => item.sourceId === id);
+    const source = state.media.find(item => item.id === id);
+    if (!source || !route?.scriptId || route.scriptId !== form.dataset.navigationScript
+        || !canNavigateRoute(state, source, route) || pendingRouteNavigation.has(id)) return;
+    const fields = new FormData(form);
+    const action = fields.get('action');
+    let request: RouteNavigationRequest;
+    switch (action) {
+      case 'bookmark-name': case 'chapter-name': {
+        const name = String(fields.get('name') ?? '').trim();
+        if (!name) { showToast(t('routeNavigation.invalid'), 'error'); return; }
+        request = { action, name };
+        break;
+      }
+      case 'bookmark-index': case 'chapter-index': {
+        const position = fields.get('index');
+        const index = Number(position);
+        if (position === null || position === '' || !Number.isInteger(index) || index < 0 || index > 2_147_483_647) {
+          showToast(t('routeNavigation.invalid'), 'error'); return;
+        }
+        request = { action, index };
+        break;
+      }
+      case 'bookmark-next': case 'bookmark-previous': case 'chapter-next': case 'chapter-previous':
+        request = { action };
+        break;
+      case 'script-start': {
+        const offsetSeconds = Number(fields.get('offset') ?? 0);
+        if (!Number.isFinite(offsetSeconds) || Math.abs(offsetSeconds) > 86_400) {
+          showToast(t('routeNavigation.invalid'), 'error'); return;
+        }
+        request = { action, offsetSeconds, onlyWhenBefore: fields.get('before') === 'on' };
+        break;
+      }
+      default: showToast(t('routeNavigation.invalid'), 'error'); return;
+    }
+    pendingRouteNavigation.add(id);
+    updateNavigationAvailability(form, state, source);
+    try {
+      const moved = await store.navigateRoute(id, route.scriptId, request);
+      showToast(t('routeNavigation.success', { seconds: String(moved.positionSeconds) }));
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : t('routeNavigation.failed'), 'error');
+    } finally {
+      pendingRouteNavigation.delete(id);
+      const latest = store.getState();
+      const current = latest.media.find(item => item.id === id);
+      for (const activeForm of appRoot.querySelectorAll<HTMLFormElement>('[data-runtime-navigation]'))
+        if (current && activeForm.dataset.runtimeNavigation === id) updateNavigationAvailability(activeForm, latest, current);
+    }
+    return;
+  }
   if (form.dataset.authForm) {
     event.preventDefault();
     const values = new FormData(form);
@@ -2200,7 +2416,7 @@ async function handleSubmit(event: SubmitEvent) {
         showToast('Output target created');
       }
     } else {
-      const inputs = readDeviceAxisForm(form);
+      const inputs = readDeviceAxisForm(form, true);
       if (inputs.length === 0) throw new Error('The fixed axis configuration is unavailable.');
       for (const input of inputs) {
         if (!input.axis || !Number.isFinite(input.minimum) || !Number.isFinite(input.maximum)
@@ -2229,7 +2445,7 @@ async function handleSubmit(event: SubmitEvent) {
   }
 }
 
-function readDeviceAxisForm(form: HTMLFormElement): DeviceAxisSetting[] {
+function readDeviceAxisForm(form: HTMLFormElement, saving = false): DeviceAxisSetting[] {
   return Array.from(form.querySelectorAll<HTMLElement>('[data-axis-row]')).map((row): DeviceAxisSetting => {
     const numberValue = (field: string) => Number(row.querySelector<HTMLInputElement>(`[data-axis-field="${field}"]`)?.value);
     const checkedValue = (field: string) => row.querySelector<HTMLInputElement>(`[data-axis-field="${field}"]`)?.checked ?? false;
@@ -2244,8 +2460,35 @@ function readDeviceAxisForm(form: HTMLFormElement): DeviceAxisSetting[] {
       limitMinimum: numberValue('limitMinimum'),
       limitMaximum: numberValue('limitMaximum'),
       maximumTravel: travelValue === '' ? null : Number(travelValue),
+      linkAxis: row.querySelector<HTMLSelectElement>('[data-axis-field="linkAxis"]')?.value ?? '',
+      linkHasPriority: checkedValue('linkHasPriority'),
+      ...(saving ? {
+        autoHomeEnabled: checkedValue('autoHomeEnabled'),
+        autoHomeInsideScript: checkedValue('autoHomeInsideScript'),
+        autoHomeDelay: numberValue('autoHomeDelay'),
+        autoHomeDuration: numberValue('autoHomeDuration'),
+        autoHomeTarget: numberValue('autoHomeTarget'),
+        smartLimitInputAxis: row.querySelector<HTMLSelectElement>('[data-axis-field="smartLimitInputAxis"]')?.value ?? '',
+        smartLimitMode: row.querySelector<HTMLSelectElement>('[data-axis-field="smartLimitMode"]')?.value,
+        smartLimitTarget: numberValue('smartLimitTarget'),
+        smartLimitPoints: readSmartLimitCurve(row),
+      } : {}),
     };
   });
+}
+
+function readSmartLimitCurve(row: HTMLElement): { x: number; y: number }[] {
+  const value = row.querySelector<HTMLInputElement>('[data-axis-field="smartLimitPoints"]')?.value.trim() ?? '';
+  if (!value) return [];
+  const points = value.split(',').map((item) => {
+    const [x, y, ...extra] = item.split(':').map((part) => part.trim());
+    if (!x || !y || extra.length) throw new Error(`${row.dataset.axisRow} smart limit points must use X:Y pairs.`);
+    return { x: Number(x), y: Number(y) };
+  });
+  if (points.length > 64 || points.some(({ x, y }, i) => !Number.isFinite(x) || !Number.isFinite(y)
+    || x < (i === 0 ? 0 : points[i - 1].x) || x > 100 || y < 0 || y > 100))
+    throw new Error(`${row.dataset.axisRow} smart limit requires up to 64 ordered points in 0–100%.`);
+  return points;
 }
 
 function synchronizeAxisRow(row: HTMLElement, changedField = '') {
@@ -2281,6 +2524,10 @@ function updateAxisVisualization(form: HTMLFormElement) {
 
 function handleInput(event: Event) {
   const target = event.target as HTMLInputElement | HTMLSelectElement;
+  if (target instanceof HTMLSelectElement && target.hasAttribute('data-navigation-action') && target.form) {
+    synchronizeNavigationFields(target.form);
+    return;
+  }
   const wizardSelectAxis = (target as HTMLInputElement).dataset?.axisWizardSelect;
   if (wizardSelectAxis) {
     const checked = (target as HTMLInputElement).checked;
@@ -2399,6 +2646,35 @@ function handleInput(event: Event) {
       .catch((error: unknown) => showToast(error instanceof Error ? error.message : 'Script assignment failed.', 'error'));
     return;
   }
+  const runtimeScriptSyncSourceId = target.dataset.runtimeSourceScriptSync;
+  if (runtimeScriptSyncSourceId && event.type === 'change' && target instanceof HTMLInputElement) {
+    const checked = target.checked;
+    const routes = store.getState().runtimeRoutes.map((route) => route.sourceId === runtimeScriptSyncSourceId
+      ? { ...route, syncOnScriptResourceChanged: checked } : route);
+    void store.setRuntimeRoutes(routes)
+      .catch((error: unknown) => {
+        target.checked = !checked;
+        showToast(error instanceof Error ? error.message : 'Script synchronization setting failed.', 'error');
+      });
+    return;
+  }
+  const detachSource = target.dataset.runtimeDetachSource;
+  const detachAxis = target.dataset.runtimeDetachAxis;
+  if (detachSource && detachAxis && event.type === 'change' && target instanceof HTMLInputElement) {
+    const checked = target.checked;
+    const routes = store.getState().runtimeRoutes.map((route) => {
+      if (route.sourceId !== detachSource) return route;
+      const selected = new Set(route.detachedScriptAxes);
+      if (checked) selected.add(detachAxis);
+      else selected.delete(detachAxis);
+      return { ...route, detachedScriptAxes: [...selected] };
+    });
+    void store.setRuntimeRoutes(routes).catch((error: unknown) => {
+      target.checked = !checked;
+      showToast(error instanceof Error ? error.message : 'Axis binding update failed.', 'error');
+    });
+    return;
+  }
   const runtimeSpeedSourceId = target.dataset.runtimeSourceSpeed;
   if (runtimeSpeedSourceId && event.type === 'change') {
     void store.setMediaSourcePlaybackSpeed(runtimeSpeedSourceId, Number(target.value))
@@ -2429,6 +2705,10 @@ function handleInput(event: Event) {
     const form = target.closest<HTMLFormElement>('[data-resource-form="media"]');
     if (form) synchronizeMediaForm(form, false);
   }
+  if (target.id === 'output-update-type' && event.type === 'change') {
+    const form = target.closest<HTMLFormElement>('[data-resource-form="output"]');
+    if (form) synchronizeOutputForm(form, false);
+  }
   if (target.id === 'output-protocol' && event.type === 'change') {
     const form = target.closest<HTMLFormElement>('[data-resource-form="output"]');
     if (form) {
@@ -2455,6 +2735,7 @@ appRoot.addEventListener('pointerdown', handleRoutingPointerDown);
 appRoot.addEventListener('pointermove', handleRoutingPointerMove);
 appRoot.addEventListener('pointerup', handleRoutingPointerUp);
 appRoot.addEventListener('pointercancel', handleRoutingPointerUp);
+appRoot.addEventListener('toggle', routeSegments.onToggle, true);
 appRoot.addEventListener('submit', (event) => { void handleSubmit(event); });
 appRoot.addEventListener('input', handleInput);
 appRoot.addEventListener('change', handleInput);
@@ -2462,6 +2743,7 @@ importInput.addEventListener('change', () => { void importSelectedFile(); });
 if (explicitDemo) unsubscribeStore = store.subscribe(onStoreChanged);
 else renderConnectionScreen();
 document.addEventListener('visibilitychange', () => {
+  routeSegments.visibilityChanged();
   if (document.hidden) {
     stopAxisPreviewAnimations();
     if (statusRenderTimer !== undefined) clearTimeout(statusRenderTimer);
@@ -2471,6 +2753,7 @@ document.addEventListener('visibilitychange', () => {
   if (explicitDemo || store.getState().mode === 'server') onStoreChanged(store.getState(), 'status');
 });
 window.addEventListener('pagehide', (event) => {
+  routeSegments.stop();
   if (event.persisted) store.setVisible(false); else store.close();
   stopAxisPreviewAnimations();
   destroyOsrAxisPreview();

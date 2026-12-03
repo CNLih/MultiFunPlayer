@@ -1,0 +1,20 @@
+{
+  "version": "1.0",
+  "actions": [{"at":500,"pos":20},{"at":1000,"pos":20},{"at":1700,"pos":80},{"at":6500,"pos":35}],
+  "axes":[{"id":"R0","actions":[{"at":100,"pos":45},{"at":1200,"pos":66},{"at":6500,"pos":40}]}],
+  "metadata":{
+    "chapters":[
+      {"name":"Intro","startTime":"00:00:00.800","endTime":"00:00:01.900"},
+      {"name":"连接段","startTime":"00:00:01.500","endTime":"00:00:02.700"},
+      {"name":"overlapping-contains","startTime":"00:00:00.100","endTime":"00:00:04.000"},
+      {"name":"Ending","startTime":"00:00:06.000","endTime":"00:00:04.200"},
+      {"name":"invalid-negative","startTime":"-00:00:01","endTime":"00:00:00.300"}
+    ],
+    "bookmarks":[
+      {"name":"Later","time":"00:00:04.250"},
+      {"name":"书签","time":"00:00:02.750"},
+      {"name":"Opening","time":"00:00:00.850"},
+      {"name":"invalid-negative","time":"-00:00:01"}
+    ]
+  }
+}

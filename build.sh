@@ -64,6 +64,7 @@ Server package options:
   --framework-dependent         Require the .NET 10 runtime on the target.
 
 fnOS package options:
+  --image REPOSITORY@sha256:...  Embed an immutable image reference in the FPK.
   --force                        Replace existing FPK output files.
   --output-dir PATH              Used for a single x86 or arm target.
 
@@ -191,7 +192,7 @@ ensure_docs_dependencies() {
 
 restore_server() {
     resolve_dotnet
-    run_command "$DOTNET" restore "$server_project" --locked-mode --disable-parallel
+    run_command "$DOTNET" restore "$server_project" --locked-mode --disable-parallel "$@"
 }
 
 restore_solution() {
@@ -373,7 +374,7 @@ cmd_run_docker() {
     local args=(compose -f "$compose_file")
     [[ "$simulators" == false ]] || args+=(--profile simulators)
     args+=(up)
-    [[ "$build" == false ]] || args+=(--build)
+    if [[ "$build" == true ]]; then args+=(--build); else args+=(--no-build); fi
     [[ "$detached" == false ]] || args+=(-d)
     run_command "$DOCKER" "${args[@]}"
 }
@@ -468,9 +469,11 @@ cmd_soak() {
     build_web false
     run_command "$DOTNET" build "$server_project" --configuration Release --no-restore
     local duration poll output
+    local -a mode=()
     case "$preset" in
         30|30s) duration=30; poll=0.5; output="$script_dir/artifacts/soak/portable-soak-30s.json" ;;
-        8h) duration=28800; poll=1; output="$script_dir/artifacts/soak/portable-soak-8h.json" ;;
+        8h) duration=28800; poll=1; output="$script_dir/artifacts/soak/portable-soak-8h.json"
+            mode=(--protocol tcp --update-rate-hz 100 --warmup-seconds 60 --require-tcp-timing --max-rss-mib 512 --routed) ;;
         ''|*[!0-9]*) die 'soak target must be 30, 8h, or an integer number of seconds' ;;
         *) duration=$preset; poll=1; output="$script_dir/artifacts/soak/portable-soak-${duration}s.json" ;;
     esac
@@ -481,7 +484,7 @@ cmd_soak() {
         --poll-seconds "$poll" \
         --max-revision-interval-ms 100 \
         --max-coalesced-frames 0 \
-        --output "$output" "$@"
+        --output "$output" "${mode[@]}" "$@"
 }
 
 cmd_package_server() {
@@ -514,11 +517,15 @@ cmd_package_server() {
     if [[ "$dry_run" != 1 ]]; then
         staging_dir=$(mktemp -d "$output_root/.publish-staging.XXXXXX")
     fi
-    restore_server
+    if [[ -n "$rid" ]]; then
+        restore_server --property:RuntimeIdentifier="$rid" --property:SelfContained="$self_contained"
+    else
+        restore_server
+    fi
     build_web false
     local args=(publish "$server_project" --configuration Release --no-restore --output "$staging_dir")
     if [[ -n "$rid" ]]; then
-        args+=(--runtime "$rid" --self-contained "$self_contained")
+        args+=(--property:RuntimeIdentifier="$rid" --self-contained "$self_contained")
     else
         args+=(--self-contained false --property:UseAppHost=false)
     fi
@@ -560,9 +567,17 @@ cmd_package_fnos() {
     shift || true
     local force=false
     local output_dir=''
+    local -a image_args=() validation_image=()
     while (($# > 0)); do
         case "$1" in
             --force) force=true; shift ;;
+            --image)
+                (($# >= 2)) || die '--image requires a repository@sha256:digest.'
+                source "$script_dir/deploy/image-digest.sh"
+                is_image_digest_reference "$2" || die '--image requires a repository with a SHA-256 digest, not a tag.'
+                image_args=(--image "$2")
+                validation_image=("$2")
+                shift 2 ;;
             --output-dir) (($# >= 2)) || die '--output-dir requires a value'; output_dir=$2; shift 2 ;;
             *) die "unknown fnOS package option: $1" ;;
         esac
@@ -579,10 +594,10 @@ cmd_package_fnos() {
     local platform
     for platform in "${platforms[@]}"; do
         local platform_output=${output_dir:-"$script_dir/artifacts/fnos/$platform"}
-        local args=(--platform "$platform" --output-dir "$platform_output")
+        local args=(--platform "$platform" --output-dir "$platform_output" "${image_args[@]}")
         [[ "$force" == false ]] || args+=(--force)
         run_command "$script_dir/deploy/fnos/build-fpk.sh" "${args[@]}"
-        run_command "$script_dir/deploy/validate-fpk.sh" "$platform_output/multifunplayer.fpk" "$platform"
+        run_command "$script_dir/deploy/validate-fpk.sh" "$platform_output/multifunplayer.fpk" "$platform" "${validation_image[@]}"
         if [[ "$dry_run" != 1 ]]; then
             run_in_directory "$platform_output" sha256sum --check multifunplayer.fpk.sha256
         fi

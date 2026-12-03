@@ -1,5 +1,7 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using MultiFunPlayer.Application;
+using MultiFunPlayer.Infrastructure.Output;
 
 namespace MultiFunPlayer.Server;
 
@@ -99,9 +101,15 @@ public sealed record OutputTargetResponse(
     uint? DeviceIndex = null,
     string ActuatorType = "Vibrate",
     uint ActuatorIndex = 0,
-    int DurationMilliseconds = 50)
+    int DurationMilliseconds = 50,
+    IReadOnlyDictionary<string, TCodeAxisSettings>? TCodeAxes = null,
+    [property: JsonPropertyName("tcodeOutputPrecision")] int? TCodeOutputPrecision = null,
+    bool SendDirtyValuesOnly = false,
+    bool OffloadElapsedTime = false,
+    string? UpdateType = null)
 {
     public long CoalescedFrames { get; init; }
+    public long SupersededFrames { get; init; }
 }
 
 public sealed record OutputTargetRequest(
@@ -123,7 +131,12 @@ public sealed record OutputTargetRequest(
     uint? DeviceIndex = null,
     string ActuatorType = "Vibrate",
     uint ActuatorIndex = 0,
-    int DurationMilliseconds = 50);
+    int DurationMilliseconds = 50,
+    IReadOnlyDictionary<string, TCodeAxisSettings>? TCodeAxes = null,
+    [property: JsonPropertyName("tcodeOutputPrecision")] int? TCodeOutputPrecision = null,
+    bool SendDirtyValuesOnly = false,
+    bool OffloadElapsedTime = false,
+    string? UpdateType = null);
 
 public sealed record MediaSourceResponse(
     string Id,
@@ -140,7 +153,8 @@ public sealed record MediaSourceResponse(
     string? DeviceId = null,
     MediaControlCapabilitiesResponse? Controls = null,
     bool HasSecretValue = false,
-    string? SecretValueHint = null);
+    string? SecretValueHint = null,
+    bool ClockStale = false);
 
 public sealed record MediaControlCapabilitiesResponse(
     bool CanPlayPause,
@@ -172,6 +186,12 @@ public sealed record MediaSourceRequest(
 
 public sealed record SeekRequest(double PositionSeconds);
 
+public sealed record RouteNavigationRequest(string? Action, string? Name = null, int? Index = null,
+    double OffsetSeconds = 0, bool OnlyWhenBefore = false);
+
+public sealed record RouteSegmentLoopRequest(double? StartSeconds = null, double? EndSeconds = null,
+    bool CurrentChapter = false);
+
 public sealed record PlaybackSpeedRequest(double PlaybackSpeed);
 
 public sealed record DeviceAxesPoseRequest(
@@ -184,7 +204,9 @@ public sealed record RuntimeSourceRouteRequest(
     string[]? OutputIds,
     bool LoopEnabled = false,
     string? ScriptId = null,
-    string? ScriptMatchMode = "exact");
+    string? ScriptMatchMode = "exact",
+    bool? SyncOnScriptResourceChanged = null,
+    string[]? DetachedScriptAxes = null);
 
 public sealed record RuntimeRoutesRequest(RuntimeSourceRouteRequest[]? Routes);
 
@@ -193,7 +215,9 @@ public sealed record RuntimeSourceRouteResponse(
     string[] OutputIds,
     bool LoopEnabled,
     string? ScriptId = null,
-    string ScriptMatchMode = "global");
+    string ScriptMatchMode = "global",
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? SyncOnScriptResourceChanged = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[]? DetachedScriptAxes = null);
 
 public static class ApiModelMapper
 {

@@ -2,7 +2,7 @@ using MultiFunPlayer.Common;
 
 namespace MultiFunPlayer.Application.Tests;
 
-public sealed class PlaybackSessionTests
+public sealed partial class PlaybackSessionTests
 {
     [Fact]
     public void InsideScript_RespectsPerAxisOffsetScaleAndInversion()
@@ -171,6 +171,34 @@ public sealed class PlaybackSessionTests
         var noise = new OpenSimplex(PlaybackAxisOptions.Desktop(DeviceAxis.Parse("R0")).MotionSeed);
         var expected = MathUtils.Clamp01(MathUtils.Map(noise.Calculate2D(0, 0, 1, 1, 1), -1, 1, 0, 1));
         Assert.Equal(expected, second["R0"].Value!.Value, precision: 9);
+    }
+
+    [Theory]
+    [InlineData("L0", "R0")]
+    [InlineData("R0", "L0")]
+    public void LinkedMotionLimitUsesPreviousCompletedSpeedForEitherAxisOrder(string linked, string controlled)
+    {
+        DeviceAxis.InitializeDefaults();
+        var session = new PlaybackSession { Sync = new(DurationSeconds: 0) };
+        var tracks = new Dictionary<string, KeyframeCollection>
+        {
+            [linked] = [new(0, .2), new(.1, .25), new(1, .25)]
+        };
+        var axes = new Dictionary<string, AxisConfiguration>
+        {
+            [linked] = new(linked, Interpolation: InterpolationType.Linear),
+            [controlled] = new(controlled)
+            {
+                Playback = new(MotionProvider: "Pattern", MotionProviderWithoutScript: true,
+                    MotionPattern: "Saw", MotionSpeed: 4, MotionProviderWithAxis: linked)
+            }
+        };
+        Assert.Null(session.Step(0, .1, true, tracks, axes)[controlled].Value);
+        Assert.Equal(0, session.Step(.1, .1, true, tracks, axes)[controlled].Value);
+        // The linked axis has just become stationary. Its preceding completed
+        // .5 units/s still permits a .05 move during this tick.
+        Assert.Equal(.05, session.Step(.2, .1, true, tracks, axes)[controlled].Value!.Value, precision: 10);
+        Assert.Equal(.05, session.Step(.2, .1, false, tracks, axes)[controlled].Value!.Value, precision: 10);
     }
 
     [Fact]

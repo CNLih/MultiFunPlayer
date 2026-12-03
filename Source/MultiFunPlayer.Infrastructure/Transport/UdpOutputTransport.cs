@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 
 namespace MultiFunPlayer.Infrastructure.Transport;
@@ -17,9 +18,35 @@ public sealed class UdpOutputTransport : BoundedOutputTransport
 
     protected override async Task ConnectCoreAsync(CancellationToken cancellationToken)
     {
-        _client = new UdpClient();
         cancellationToken.ThrowIfCancellationRequested();
-        _client.Connect(_host, _port);
+        var addresses = IPAddress.TryParse(_host, out var literal)
+            ? [literal]
+            : await Dns.GetHostAddressesAsync(_host, cancellationToken).ConfigureAwait(false);
+        SocketException? lastError = null;
+        // Keep the legacy IPv4 preference for dual-stack names, but allow IPv6-only peers.
+        foreach (var address in addresses.OrderBy(address => address.AddressFamily != AddressFamily.InterNetwork))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            UdpClient? candidate = null;
+            try
+            {
+                candidate = new UdpClient(address.AddressFamily);
+                candidate.Connect(new IPEndPoint(address, _port));
+                _client = candidate;
+                candidate = null;
+                return;
+            }
+            catch (SocketException exception)
+            {
+                lastError = exception;
+            }
+            finally
+            {
+                candidate?.Dispose();
+            }
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        throw lastError ?? new SocketException((int)SocketError.HostNotFound);
     }
 
     protected override async ValueTask SendCoreAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)

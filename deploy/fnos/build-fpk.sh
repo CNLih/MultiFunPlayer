@@ -2,9 +2,12 @@
 set -Eeuo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+source "$script_dir/../image-digest.sh"
 project_dir="$script_dir/fnpack"
 output_dir=${MFP_FNOS_OUTPUT_DIR:-"$script_dir/../../artifacts/fnos"}
 platform=x86
+image_digest=''
+image_selected=false
 force=false
 fnpack_cmd=${FNPACK:-fnpack}
 
@@ -15,6 +18,8 @@ Usage: deploy/fnos/build-fpk.sh [options]
 Options:
   --platform x86|arm       Build the fnOS x86 or ARM package (default: x86).
   --output-dir PATH        Write the FPK to PATH (default: artifacts/fnos).
+  --image REPOSITORY@sha256:DIGEST
+                           Embed an immutable Docker image reference in the FPK.
   --force                  Replace an existing multifunplayer.fpk.
   -h, --help               Show this help.
 
@@ -34,6 +39,12 @@ while (($# > 0)); do
         --output-dir)
             (($# >= 2)) || { printf '%s\n' "--output-dir requires a value" >&2; exit 2; }
             output_dir=$2
+            shift 2
+            ;;
+        --image)
+            (($# >= 2)) || { printf '%s\n' "--image requires a value" >&2; exit 2; }
+            image_digest=$2
+            image_selected=true
             shift 2
             ;;
         --force)
@@ -61,6 +72,11 @@ case "$platform" in
         ;;
 esac
 
+if [[ "$image_selected" == true ]] && ! is_image_digest_reference "$image_digest"; then
+    printf '%s\n' '--image must be a repository followed by @sha256: and 64 lowercase hex digits' >&2
+    exit 2
+fi
+
 test -d "$project_dir/app" || { printf '%s\n' "missing fnpack project: $project_dir" >&2; exit 1; }
 test -f "$project_dir/manifest" || { printf '%s\n' "missing fnpack manifest" >&2; exit 1; }
 
@@ -86,6 +102,12 @@ trap cleanup EXIT
 tmp_project="$tmp_root/fnpack"
 cp -a "$project_dir" "$tmp_project"
 sed -i -E "s/^platform[[:space:]]*=.*/platform              = $platform/" "$tmp_project/manifest"
+if [[ "$image_selected" == true ]]; then
+    compose="$tmp_project/app/docker/docker-compose.yaml"
+    count=$(grep -Ec '^[[:space:]]*image:' "$compose" || :)
+    [[ "$count" == 1 ]] || { printf '%s\n' 'Expected exactly one Compose image entry' >&2; exit 1; }
+    sed -i -E "s|^([[:space:]]*image:).*|\1 $image_digest|" "$compose"
+fi
 find "$tmp_project/cmd" -type f -exec chmod 0755 {} +
 
 build_dir="$output_dir"

@@ -1,5 +1,7 @@
 import importlib.util
+import socket
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -85,6 +87,54 @@ class PortableSoakTests(unittest.TestCase):
         self.assertFalse(result["passed"])
         self.assertEqual(9.5, result["observedDurationSeconds"])
         self.assertIn("below minimum", result["failures"][0])
+
+    def test_tcp_probe_handles_stream_fragments_and_multiple_frames(self):
+        with MODULE.TcpProbe(100) as probe:
+            probe.measure_after_ns = 0
+            with socket.create_connection(("127.0.0.1", probe.port)) as sender:
+                sender.sendall(b"L000")
+                sender.sendall(b"00I10\nL09999I10 R05123I10\nL05000 L01234\n")
+            deadline = time.monotonic() + 2
+            while probe.invalid == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        result = probe.summary()
+        self.assertEqual(2, result["validFrames"])
+        self.assertEqual(2, result["distinctL0Values"])
+        self.assertEqual(1, result["invalidFrames"])
+        self.assertTrue(MODULE.tcp_failures(result, 1, 100, False))
+
+    def test_interval_histogram_counts_only_l0_and_keeps_wire_timing_independent(self):
+        with MODULE.TcpProbe(20) as probe:
+            probe.measure_after_ns = 10
+            probe.measure_until_ns = 200_000_010
+            probe.record(b"L02000I50", 9)
+            probe.record(b"L02000I10 L13000I50", 10)
+            probe.record(b"L02001I11", 50_000_010)
+            probe.record(b"L02002", 100_000_010)
+            probe.record(b"L02003I9999999999999", 150_000_010)
+            probe.record(b"L02004I50", 200_000_010)
+        result = probe.summary()
+        self.assertEqual({10: 1, 11: 1, 10_001: 1}, result["l0IntervalMillisecondsHistogram"])
+        self.assertEqual(1, result["l0WithoutInterval"])
+        self.assertEqual(20, result["observedHz"])
+
+    def test_route_readback_requires_exactly_the_expected_binding(self):
+        expected = {"sourceId": "internal", "outputIds": ["wire"], "scriptId": "fixture.funscript",
+                    "scriptMatchMode": "manual", "loopEnabled": False}
+        self.assertTrue(MODULE.route_matches([expected], expected))
+        self.assertFalse(MODULE.route_matches([], expected))
+        self.assertFalse(MODULE.route_matches([expected, expected], expected))
+        self.assertFalse(MODULE.route_matches([{**expected, "scriptMatchMode": "global"}], expected))
+        self.assertFalse(MODULE.route_matches([{**expected, "outputIds": ["elsewhere"]}], expected))
+
+    def test_routed_fixture_rejects_the_global_clock_and_duplicate_samples(self):
+        fixture = MODULE.script_fixture(10_001, varied=True)
+        self.assertGreaterEqual(fixture["actions"][-1]["at"], 10_001)
+        self.assertEqual([20, 80, 20], [action["pos"] for action in fixture["actions"][:3]])
+        valid = {"validFrames": 1000, "l0Frames": 1000, "l0Transitions": 998, "l0Minimum": 1999, "l0Maximum": 7999}
+        self.assertEqual([], MODULE.check_routed_wire(valid))
+        for fault in ({"l0Minimum": 500}, {"l0Transitions": 50}, {"l0Frames": 800}):
+            self.assertTrue(MODULE.check_routed_wire({**valid, **fault}))
 
 
 if __name__ == "__main__":

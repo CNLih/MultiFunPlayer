@@ -1,6 +1,46 @@
 import type { LocaleSchema } from "./index";
 
 export const zh: LocaleSchema = {
+  routeSegment: {
+    title: "片段循环", start: "起点（秒）", end: "终点（秒）",
+    apply: "设置片段", chapter: "循环当前章节", clear: "清除片段",
+    loadClock: "将绑定脚本载入共享时钟", playClock: "播放共享时钟", pauseClock: "暂停共享时钟",
+    loading: "正在读取片段状态…", inactive: "无片段循环。",
+    readFailed: "无法读取片段状态。", writeFailed: "无法更改片段。",
+    invalid: "请输入媒体时长范围内有效的起点和终点。",
+    unavailable: "需要可用的媒体时钟，以及兼容的脚本或输出。",
+    bounds: "{start}–{end} 秒。", owner: "共享时钟由路由 {owner} 控制。",
+    phase: {
+      internal: "已启用循环。", dispatching: "正在发送跳转命令；输出暂缓。",
+      "awaiting-observation": "等待远端报告位置；输出暂缓。",
+      running: "远端位置已确认。", faulted: "跳转未获确认；输出暂缓。请清除或重设片段。",
+      retired: "远端媒体已更换；输出暂缓。请清除或重设片段。",
+    },
+  },
+  routeNavigation: {
+    title: "脚本导航",
+    unavailable: "请绑定命名脚本，并连接可跳转的媒体时钟。",
+    action: "导航操作",
+    name: "名称",
+    index: "索引（从 0 开始）",
+    offset: "偏移（秒）",
+    onlyWhenBefore: "仅在当前位置早于目标时跳转",
+    go: "跳转",
+    invalid: "请输入有效的导航条件。",
+    success: "已跳转至 {seconds} 秒",
+    failed: "导航失败。",
+    actions: {
+      "script-start": "脚本起点",
+      "bookmark-name": "按名称定位书签",
+      "bookmark-index": "按索引定位书签",
+      "bookmark-next": "下一个书签",
+      "bookmark-previous": "上一个书签",
+      "chapter-name": "按名称定位章节",
+      "chapter-index": "按索引定位章节",
+      "chapter-next": "下一章节",
+      "chapter-previous": "上一章节",
+    },
+  },
   nav: {
     brandSubtitle: "控制中心",
     workspace: "工作区",

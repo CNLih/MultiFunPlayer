@@ -17,7 +17,8 @@ public sealed record MigratedConfiguration(
     IReadOnlyList<MigratedOutput> Outputs,
     IReadOnlyList<MigratedMediaSource> MediaSources,
     IReadOnlyList<string> ScriptRoots,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    int? SelectedDeviceOutputPrecision = null);
 
 public sealed record ConfigurationMigrationResult(bool Success, MigratedConfiguration? Configuration,
     string? Error)
@@ -64,6 +65,13 @@ public sealed class ConfigurationMigrationService
         if (selectedDevice is null)
             selectedDevice = ReadString(selected?["Name"]);
 
+        var selectedDevicePrecision = ReadInt(selected?["OutputPrecision"]);
+        if (selected?["OutputPrecision"] is not null && selectedDevicePrecision is not (>= 1 and <= 8))
+        {
+            warnings.Add("The selected desktop device has an invalid or unsupported output precision.");
+            selectedDevicePrecision = null;
+        }
+
         var axes = (AsArray(selected?["Axes"]) ?? [])
             .OfType<JsonObject>()
             .Select(axis => new MigratedAxis(
@@ -74,14 +82,14 @@ public sealed class ConfigurationMigrationService
             .ToArray();
 
         if (ContainsPlaybackSettings(root))
-            warnings.Add("Desktop script playback settings were detected and are not applied by this migration. Re-enter offsets, sync, auto-home, links, and motion providers.");
+            warnings.Add("Desktop script playback settings were detected and are not applied by this migration. Re-enter offsets, sync, auto-home, links, smart limits, and motion providers.");
         var outputs = ReadOutputs(root["OutputTarget"], warnings);
         var mediaSources = ReadMediaSources(root["MediaSource"], warnings);
         var scriptRoots = ReadScriptRoots(root, warnings);
 
         return new ConfigurationMigrationResult(true,
             new MigratedConfiguration(1, sourceVersion, selectedDevice, axes, outputs,
-                mediaSources, scriptRoots, warnings), null);
+                mediaSources, scriptRoots, warnings, selectedDevicePrecision), null);
     }
 
     private static IReadOnlyList<MigratedOutput> ReadOutputs(JsonNode? node, ICollection<string> warnings)
@@ -105,7 +113,7 @@ public sealed class ConfigurationMigrationService
             outputs.Add(new MigratedOutput(
                 ReadString(item["Name"]) ?? $"{protocol}-{outputs.Count + 1}",
                 protocol,
-                NormalizePathOrEndpoint(ReadString(item["Endpoint"]) ?? ReadString(item["Uri"])),
+                ReadEndpoint(ReadString(item["Endpoint"]) ?? ReadString(item["Uri"]), warnings),
                 ReadBool(item["Enabled"]) ?? false));
         }
 
@@ -120,8 +128,8 @@ public sealed class ConfigurationMigrationService
 
         AddSecretWarnings(media, warnings);
         var selected = ReadString(media["Selected"]);
-        var endpoint = NormalizePathOrEndpoint(ReadString(media["RemoteEndpoint"])
-            ?? ReadString(media["Endpoint"]));
+        var endpoint = ReadEndpoint(ReadString(media["RemoteEndpoint"])
+            ?? ReadString(media["Endpoint"]), warnings);
         return selected is null ? [] : [new MigratedMediaSource(selected, true, endpoint)];
     }
 
@@ -172,6 +180,7 @@ public sealed class ConfigurationMigrationService
             if (property.Key.Contains("AutoHome", StringComparison.OrdinalIgnoreCase)
                 || property.Key.Contains("ScriptScale", StringComparison.OrdinalIgnoreCase)
                 || property.Key.Equals("SyncSettings", StringComparison.OrdinalIgnoreCase)
+                || property.Key.Contains("SmartLimit", StringComparison.OrdinalIgnoreCase)
                 || property.Key.Contains("MotionProvider", StringComparison.OrdinalIgnoreCase))
                 return true;
             if (property.Value is JsonObject child && ContainsPlaybackSettings(child))
@@ -199,6 +208,28 @@ public sealed class ConfigurationMigrationService
 
     private static double? ReadDouble(JsonNode? node)
         => node is JsonValue value && value.TryGetValue<double>(out var result) ? result : null;
+
+    private static string? ReadEndpoint(string? value, ICollection<string> warnings)
+    {
+        var normalized = NormalizePathOrEndpoint(value);
+        if (normalized is null)
+            return null;
+
+        // The import is a read-only report, not a trusted connection descriptor.
+        // URLs can carry credentials outside standalone password/key fields. Do not
+        // guess which query or fragment values are public, or publish a trimmed URL
+        // that could be mistaken for confirmation that the endpoint is usable.
+        var scheme = normalized.IndexOf("://", StringComparison.Ordinal);
+        var start = scheme >= 0 ? scheme + 3 : normalized.StartsWith("//", StringComparison.Ordinal) ? 2 : 0;
+        var path = normalized.IndexOf('/', start);
+        var authority = path >= 0 ? normalized.AsSpan(start, path - start) : normalized.AsSpan(start);
+        if (authority.Contains('@') || normalized.Contains('?') || normalized.Contains('#'))
+        {
+            warnings.Add("A desktop endpoint containing user information, a query, or a fragment was omitted. Re-enter it without credentials.");
+            return null;
+        }
+        return normalized;
+    }
 
     private static string? NormalizePathOrEndpoint(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim().Replace('\\', '/');

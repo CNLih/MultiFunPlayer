@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using MultiFunPlayer.Infrastructure.Media;
 using MultiFunPlayer.Infrastructure.Storage;
@@ -30,11 +31,27 @@ public sealed record MediaSourceDefinition(
     string? SecretRef = null,
     string? SecretValue = null);
 
+public sealed record ExplicitMediaSeek(long Revision, long AcceptedTimestamp, TimeSpan Target);
+
 public sealed record MediaClockSample(
     bool Connected,
     MediaClockResponse State,
     DateTimeOffset UpdatedAtUtc,
-    long MonotonicTimestamp = 0);
+    long MonotonicTimestamp = 0,
+    long SeekRevision = 0,
+    long LastSuccessfulPollTimestamp = 0,
+    TimeSpan? MaximumPollAge = null,
+    bool HasActiveMedia = true,
+    NetworkPlaybackObservation? Observation = null,
+    long ConnectionEpoch = 0,
+    bool SupportsObservedSeek = false,
+    ExplicitMediaSeek? LastExplicitSeek = null)
+{
+    public bool IsStaleAt(long timestamp) => MaximumPollAge is { } maximum
+        && (LastSuccessfulPollTimestamp == 0 || Stopwatch.GetElapsedTime(LastSuccessfulPollTimestamp, timestamp) >= maximum);
+}
+
+internal sealed record ObservedSeekDispatch(long AcceptedTimestamp, long SeekRevision);
 
 /// <summary>
 /// Persists media source configuration without persisting credentials. The
@@ -71,6 +88,7 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
     private bool _started;
     private bool _stopped;
     private int _disposed;
+    private long _networkConnectionEpoch;
 
     public MediaSourceRegistry(StorageOptions storage, ILogger<MediaSourceRegistry> logger,
         IOfsMediaSourceAdapterFactory? ofsFactory = null,
@@ -125,14 +143,28 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
         finally { _gate.Release(); }
     }
 
+    internal bool IsConnectedInternal(string id)
+    {
+        _gate.Wait();
+        try { return _sources.TryGetValue(id, out var source) && source.Connected
+                && source.Definition.Kind.Equals("internal", StringComparison.OrdinalIgnoreCase); }
+        finally { _gate.Release(); }
+    }
+
     public MediaClockSample? GetClock(string id)
     {
         _gate.Wait();
         try
         {
-            if (!_sources.TryGetValue(id, out var source) || ToClockResponse(source) is not { } state)
+            if (!_sources.TryGetValue(id, out var source))
                 return null;
-            return new(source.Connected, state, source.MediaStateUpdatedAtUtc, source.MediaStateTimestamp);
+            lock (source.ClockGate)
+                return ToClockResponse(source) is { } state
+                    ? new(source.Connected, state, source.MediaStateUpdatedAtUtc, source.MediaStateTimestamp,
+                        source.SeekRevision, source.LastSuccessfulPollTimestamp, source.NetworkAdapter?.PlaybackSampleMaxAge,
+                        source.LastNetworkMediaState != NetworkMediaState.Empty, source.LastObservation,
+                        source.NetworkConnectionEpoch, source.NetworkAdapter?.SupportsObservedSeek is true, source.LastExplicitSeek)
+                    : null;
         }
         finally
         {
@@ -365,6 +397,70 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
         return SendCommandAsync(id, MediaSourceCommand.Seek, position, null, cancellationToken);
     }
 
+    internal Task<MediaSourceOperation> SeekFromNavigationAsync(string id, TimeSpan position,
+        MediaClockSample expected, CancellationToken cancellationToken)
+        => SendCommandAsync(id, MediaSourceCommand.Seek, position, null, cancellationToken, expected);
+
+    // Do not hold the registry gate across network I/O: other sources keep moving.
+    // Unlike a regular seek, this path never installs a guessed media position.
+    internal async Task<ObservedSeekDispatch?> SendObservedSeekAsync(string id, TimeSpan position,
+        MediaClockSample expected, bool requirePlaying, CancellationToken cancellationToken)
+    {
+        RuntimeSource source;
+        NetworkMediaSourceAdapter adapter;
+        var expectedState = expected.Observation?.State;
+        if (expectedState is null || expected.ConnectionEpoch == 0 || !expected.SupportsObservedSeek)
+            return null;
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!_sources.TryGetValue(id, out var slot) || !slot.Connected || slot.SegmentSeekInFlight
+                || slot.NetworkAdapter is not { SupportsObservedSeek: true } current)
+                return null;
+            lock (slot.ClockGate)
+                if (!SeekStillMatches(slot, expected, expectedState, requirePlaying)) return null;
+            source = slot;
+            adapter = current;
+            source.SegmentSeekInFlight = true;
+        }
+        finally { _gate.Release(); }
+
+        var accepted = 0L;
+        try
+        {
+            await adapter.SendObservedSeekAsync(position, expectedState, requirePlaying, cancellationToken).ConfigureAwait(false);
+            accepted = Stopwatch.GetTimestamp();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            _logger.LogDebug(error, "Observed segment seek failed for {SourceId}.", id);
+        }
+
+        ObservedSeekDispatch? result = null;
+        await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            source.SegmentSeekInFlight = false;
+            if (accepted != 0 && !cancellationToken.IsCancellationRequested
+                && _sources.TryGetValue(id, out var current) && ReferenceEquals(source, current)
+                && ReferenceEquals(adapter, source.NetworkAdapter) && source.Connected)
+                lock (source.ClockGate)
+                    if (SeekStillMatches(source, expected, expectedState, requirePlaying: false))
+                        result = new(accepted, ++source.SeekRevision);
+        }
+        finally { _gate.Release(); }
+        Changed?.Invoke(); // wake a paused route that is waiting on position telemetry
+        return result;
+    }
+
+    private static bool SeekStillMatches(RuntimeSource source, MediaClockSample expected, NetworkMediaState expectedState,
+        bool requirePlaying)
+        => source.NetworkConnectionEpoch == expected.ConnectionEpoch && source.SeekRevision == expected.SeekRevision
+            && source.LastObservation is { State: var state } && state != NetworkMediaState.Empty
+            && NetworkMediaSourceAdapter.SameMedia(state, expectedState) && (!requirePlaying || state.Playing)
+            && (expected.MaximumPollAge is not { } maximum || !PollStale(source, maximum, Stopwatch.GetTimestamp()));
+
     public Task<MediaSourceOperation> SetPlaybackSpeedAsync(string id, double playbackSpeed,
         CancellationToken cancellationToken = default)
     {
@@ -411,7 +507,8 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
     }
 
     private async Task<MediaSourceOperation> SendCommandAsync(string id, MediaSourceCommand command,
-        TimeSpan? position, double? playbackSpeed, CancellationToken cancellationToken)
+        TimeSpan? position, double? playbackSpeed, CancellationToken cancellationToken,
+        MediaClockSample? expected = null)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -421,6 +518,22 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
             if (!source.Connected)
                 return new(MediaSourceOperationStatus.Failed, ToResponse(source),
                     "The media source is not connected.");
+
+            if (source.SegmentSeekInFlight && command == MediaSourceCommand.Seek)
+                return new(MediaSourceOperationStatus.Invalid, Error: "An observed segment seek is already being sent.");
+            if (expected is not null)
+            {
+                lock (source.ClockGate)
+                {
+                    var now = ToClockResponse(source);
+                    if (now is null || now.SessionId != expected.State.SessionId || now.DeviceId != expected.State.DeviceId
+                        || now.MediaId != expected.State.MediaId || now.Path != expected.State.Path
+                        || now.DurationSeconds != expected.State.DurationSeconds || source.SeekRevision != expected.SeekRevision
+                        || (expected.MaximumPollAge is { } maximum && (source.LastSuccessfulPollTimestamp == 0
+                            || Stopwatch.GetElapsedTime(source.LastSuccessfulPollTimestamp) >= maximum)))
+                        return new(MediaSourceOperationStatus.Invalid, Error: "The media clock changed before navigation could dispatch.");
+                }
+            }
 
             try
             {
@@ -442,14 +555,27 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
                         if (position is null)
                             return new(MediaSourceOperationStatus.Invalid, ToResponse(source),
                                 "A seek position is required.");
+                        NetworkMediaState? pinnedMedia = null;
                         if (source.Adapter is not null)
                             await source.Adapter.SendSeekAsync(position.Value, cancellationToken).ConfigureAwait(false);
-                        else if (source.NetworkAdapter is not null)
-                            await source.NetworkAdapter.SendSeekAsync(position.Value, cancellationToken).ConfigureAwait(false);
+                        else if (source.NetworkAdapter is { } network)
+                        {
+                            if (network.SupportsObservedSeek)
+                            {
+                                lock (source.ClockGate)
+                                    pinnedMedia = expected?.Observation?.State ?? source.LastObservation?.State;
+                            }
+                            if (pinnedMedia is not null)
+                                await network.SendObservedSeekAsync(position.Value, pinnedMedia, requirePlaying: false, cancellationToken)
+                                    .ConfigureAwait(false);
+                            else
+                                await network.SendSeekAsync(position.Value, cancellationToken).ConfigureAwait(false);
+                        }
                         else
                             return new(MediaSourceOperationStatus.Failed, ToResponse(source),
                                 "This connected media source does not expose playback controls.");
-                        UpdatePosition(source, position.Value);
+                        if (!UpdatePosition(source, position.Value, pinnedMedia, Stopwatch.GetTimestamp()))
+                            return new(MediaSourceOperationStatus.Invalid, Error: "The media changed while the seek was being sent.");
                         break;
                     case MediaSourceCommand.SetPlaybackSpeed:
                         if (playbackSpeed is null)
@@ -517,13 +643,16 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
                 {
                     adapter = _ofsFactory.Create(new Uri(source.Definition.Endpoint));
                     source.Adapter = adapter;
-                    adapter.MessageReceived += message => HandleOfsMessage(source, message);
+                    adapter.MessageReceived += message =>
+                    {
+                        if (ReferenceEquals(source.Adapter, adapter)) HandleOfsMessage(source, message);
+                    };
                     adapter.ConnectionStateChanged += state =>
                     {
-                        if (state == OfsConnectionState.Disconnected)
-                            source.Connected = false;
-                        else if (state == OfsConnectionState.Faulted)
-                            source.Connected = false;
+                        if (state is not (OfsConnectionState.Disconnected or OfsConnectionState.Faulted)
+                            || !ReferenceEquals(source.Adapter, adapter)) return;
+                        source.Connected = false;
+                        Changed?.Invoke();
                     };
                     await adapter.ConnectAsync(cancellationToken).ConfigureAwait(false);
                     source.Connected = true;
@@ -562,13 +691,20 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
                     adapter = _networkFactory.Create(networkKind, new Uri(source.Definition.Endpoint),
                         token, source.Definition.DeviceId);
                     source.NetworkAdapter = adapter;
-                    adapter.StateChanged += state => HandleNetworkState(source, state);
+                    source.NetworkConnectionEpoch = Interlocked.Increment(ref _networkConnectionEpoch);
+                    adapter.PlaybackObserved += observation =>
+                    {
+                        if (ReferenceEquals(source.NetworkAdapter, adapter))
+                            HandleNetworkState(source, observation, adapter.PlaybackSampleMaxAge);
+                    };
                     adapter.ConnectionStateChanged += state =>
                     {
-                        if (state is NetworkMediaConnectionState.Disconnected or NetworkMediaConnectionState.Faulted)
-                            source.Connected = false;
+                        if (state is not (NetworkMediaConnectionState.Disconnected or NetworkMediaConnectionState.Faulted)
+                            || !ReferenceEquals(source.NetworkAdapter, adapter)) return;
+                        source.Connected = false;
                         if (state == NetworkMediaConnectionState.Faulted)
                             source.LastError = adapter.LastError;
+                        Changed?.Invoke();
                     };
                     await adapter.ConnectAsync(cancellationToken).ConfigureAwait(false);
                     source.Connected = true;
@@ -617,70 +753,108 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
             return;
         }
 
-        source.LastError = null;
-        var changed = source.LastMediaState != message.State;
-        source.LastMediaState = message.State;
-        TouchMediaClock(source);
+        bool changed;
+        lock (source.ClockGate)
+        {
+            source.LastError = null;
+            changed = source.LastMediaState != message.State;
+            source.LastMediaState = message.State;
+            TouchMediaClock(source, Stopwatch.GetTimestamp());
+        }
         if (changed) Changed?.Invoke();
     }
 
-    private void HandleNetworkState(RuntimeSource source, NetworkMediaState state)
+    private void HandleNetworkState(RuntimeSource source, NetworkPlaybackObservation observation, TimeSpan maximumAge)
     {
-        var changed = source.LastNetworkMediaState != state;
-        source.LastNetworkMediaState = state;
-        source.LastError = null;
-        TouchMediaClock(source);
+        var state = observation.State;
+        var now = Stopwatch.GetTimestamp();
+        bool changed;
+        lock (source.ClockGate)
+        {
+            changed = source.LastNetworkMediaState != state || PollStale(source, maximumAge, now);
+            source.LastNetworkMediaState = state;
+            source.LastObservation = observation;
+            source.LastError = null;
+            source.LastSuccessfulPollTimestamp = now;
+            TouchMediaClock(source, now);
+        }
         if (changed) Changed?.Invoke();
     }
 
     private void UpdatePlaying(RuntimeSource source, bool playing)
     {
-        if (source.LastNetworkMediaState is { } network)
-            source.LastNetworkMediaState = network with { Playing = playing };
-        if (source.LastMediaState is { } ofs)
-            source.LastMediaState = ofs with { Playing = playing };
-        TouchMediaClock(source);
+        lock (source.ClockGate)
+        {
+            if (source.LastNetworkMediaState is { } network)
+                source.LastNetworkMediaState = network with { Playing = playing };
+            if (source.LastMediaState is { } ofs)
+                source.LastMediaState = ofs with { Playing = playing };
+            TouchMediaClock(source, Stopwatch.GetTimestamp());
+        }
         Changed?.Invoke();
     }
 
-    private void UpdatePosition(RuntimeSource source, TimeSpan position)
+    private bool UpdatePosition(RuntimeSource source, TimeSpan position, NetworkMediaState? pinnedMedia, long accepted)
     {
-        if (source.LastNetworkMediaState is { } network)
-            source.LastNetworkMediaState = network with { Position = position };
-        if (source.LastMediaState is { } ofs)
-            source.LastMediaState = ofs with { Position = position };
-        TouchMediaClock(source);
+        lock (source.ClockGate)
+        {
+            if (pinnedMedia is not null && (source.LastObservation is not { State: var actual }
+                || !NetworkMediaSourceAdapter.SameMedia(pinnedMedia, actual))) return false;
+            var revision = ++source.SeekRevision;
+            source.LastExplicitSeek = pinnedMedia is null ? null :
+                new(revision, accepted, position > pinnedMedia.Duration ? pinnedMedia.Duration : position);
+            if (source.LastNetworkMediaState is { } network)
+                source.LastNetworkMediaState = network with { Position = position };
+            if (source.LastMediaState is { } ofs)
+                source.LastMediaState = ofs with { Position = position };
+            TouchMediaClock(source, accepted);
+        }
         Changed?.Invoke();
+        return true;
     }
 
     private void UpdatePlaybackSpeed(RuntimeSource source, double playbackSpeed)
     {
-        if (source.LastMediaState is { } ofs)
-            source.LastMediaState = ofs with { PlaybackSpeed = playbackSpeed };
-        TouchMediaClock(source);
+        lock (source.ClockGate)
+        {
+            if (source.LastMediaState is { } ofs)
+                source.LastMediaState = ofs with { PlaybackSpeed = playbackSpeed };
+            TouchMediaClock(source, Stopwatch.GetTimestamp());
+        }
         Changed?.Invoke();
     }
 
-
-    private static void TouchMediaClock(RuntimeSource source)
+    private static void TouchMediaClock(RuntimeSource source, long timestamp)
     {
         source.MediaStateUpdatedAtUtc = DateTimeOffset.UtcNow;
-        source.MediaStateTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        source.MediaStateTimestamp = timestamp;
     }
+
+    private static bool PollStale(RuntimeSource source, TimeSpan maximumAge, long now)
+        => source.LastSuccessfulPollTimestamp == 0
+            || Stopwatch.GetElapsedTime(source.LastSuccessfulPollTimestamp, now) >= maximumAge;
 
     private async Task DisconnectLockedAsync(RuntimeSource source, CancellationToken cancellationToken)
     {
-        source.Connected = false;
-        Changed?.Invoke();
         var ofsAdapter = source.Adapter;
+        var networkAdapter = source.NetworkAdapter;
         source.Adapter = null;
+        source.NetworkAdapter = null;
+        source.Connected = false;
+        lock (source.ClockGate)
+        {
+            source.LastMediaState = null;
+            source.LastNetworkMediaState = null;
+            source.LastObservation = null;
+            source.LastExplicitSeek = null;
+            source.LastSuccessfulPollTimestamp = 0;
+        }
+        Changed?.Invoke();
         if (ofsAdapter is not null)
         {
             try { await ofsAdapter.DisconnectAsync(cancellationToken).ConfigureAwait(false); }
             finally { await ofsAdapter.DisposeAsync().ConfigureAwait(false); }
         }
-        var networkAdapter = source.NetworkAdapter;
-        source.NetworkAdapter = null;
         if (networkAdapter is not null)
         {
             try { await networkAdapter.DisconnectAsync(cancellationToken).ConfigureAwait(false); }
@@ -785,11 +959,14 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
     {
         var capability = Kinds[source.Definition.Kind];
         var hasSecret = !string.IsNullOrWhiteSpace(source.Definition.SecretValue);
-        return new(source.Definition.Id, source.Definition.Name, source.Definition.Kind,
-            source.Definition.Endpoint, source.Definition.Enabled, source.Definition.AutoConnect,
-            capability.Integration, capability.Implementation, source.Connected, source.LastError,
-            ToClockResponse(source), source.Definition.DeviceId, ControlsFor(source),
-            hasSecret, hasSecret ? MaskSecret(source.Definition.SecretValue!) : null);
+        lock (source.ClockGate)
+            return new(source.Definition.Id, source.Definition.Name, source.Definition.Kind,
+                source.Definition.Endpoint, source.Definition.Enabled, source.Definition.AutoConnect,
+                capability.Integration, capability.Implementation, source.Connected, source.LastError,
+                ToClockResponse(source), source.Definition.DeviceId, ControlsFor(source),
+                hasSecret, hasSecret ? MaskSecret(source.Definition.SecretValue!) : null,
+                source.Connected && source.NetworkAdapter is { } adapter
+                    && PollStale(source, adapter.PlaybackSampleMaxAge, Stopwatch.GetTimestamp()));
     }
 
     private static MediaClockResponse? ToClockResponse(RuntimeSource source)
@@ -802,23 +979,30 @@ public sealed class MediaSourceRegistry : IHostedService, IAsyncDisposable
 
     private static MediaControlCapabilitiesResponse ControlsFor(RuntimeSource source)
     {
-        var ready = Kinds[source.Definition.Kind].Implementation == "ready"
-            && !source.Definition.Kind.Equals("internal", StringComparison.OrdinalIgnoreCase);
+        var internalSource = source.Definition.Kind.Equals("internal", StringComparison.OrdinalIgnoreCase);
+        var ready = Kinds[source.Definition.Kind].Implementation == "ready" && !internalSource;
         return new(ready, ready, ready && source.Definition.Kind.Equals("ofs",
-            StringComparison.OrdinalIgnoreCase), ready);
+            StringComparison.OrdinalIgnoreCase), ready || internalSource);
     }
 
     private sealed class RuntimeSource(MediaSourceDefinition definition)
     {
         public MediaSourceDefinition Definition { get; } = definition;
+        public object ClockGate { get; } = new();
         public bool Connected { get; set; }
         public string? LastError { get; set; }
         public OfsWebSocketMediaAdapter? Adapter { get; set; }
         public OfsMediaState? LastMediaState { get; set; }
         public NetworkMediaSourceAdapter? NetworkAdapter { get; set; }
         public NetworkMediaState? LastNetworkMediaState { get; set; }
+        public NetworkPlaybackObservation? LastObservation { get; set; }
+        public ExplicitMediaSeek? LastExplicitSeek { get; set; }
+        public long NetworkConnectionEpoch { get; set; }
+        public bool SegmentSeekInFlight { get; set; }
         public DateTimeOffset MediaStateUpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
         public long MediaStateTimestamp { get; set; } = System.Diagnostics.Stopwatch.GetTimestamp();
+        public long SeekRevision { get; set; }
+        public long LastSuccessfulPollTimestamp { get; set; }
     }
 
     private enum MediaSourceCommand

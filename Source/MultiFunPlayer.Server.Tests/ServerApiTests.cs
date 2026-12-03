@@ -18,6 +18,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using MultiFunPlayer.Application;
 using MultiFunPlayer.Common;
 using MultiFunPlayer.Infrastructure.Media;
+using MultiFunPlayer.Infrastructure.Output;
 using MultiFunPlayer.Infrastructure.Storage;
 using MultiFunPlayer.Script;
 
@@ -719,7 +720,7 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
         Assert.True(parsed.IsSuccess);
         engine.Load(parsed.Resource, "L0");
         engine.Play();
-        engine.Tick(TimeSpan.FromMilliseconds(500));
+        engine.Seek(TimeSpan.FromMilliseconds(500)); // explicit boundary is sent even before the first cadence deadline
         var fileFrame = string.Empty;
         for (var attempt = 0; attempt < 40 && !fileFrame.Contains("L0500", StringComparison.Ordinal); attempt++)
         {
@@ -741,6 +742,77 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
         Assert.Equal(OutputTargetOperationStatus.Success,
             (await restarted.DeleteAsync("file-1")).Status);
         Assert.Empty(restarted.List());
+    }
+
+    [Fact]
+    public async Task TCode_axis_overrides_are_per_target_persisted_and_reach_wire()
+    {
+        using var temp = new TemporaryDirectory();
+        var storage = new StorageOptions
+        {
+            ConfigRoot = Path.Combine(temp.Path, "config"),
+            LogsRoot = Path.Combine(temp.Path, "logs")
+        };
+        using var engine = new HeadlessPlayerEngine();
+        await using var registry = new OutputTargetRegistry(storage, engine,
+            NullLogger<OutputTargetRegistry>.Instance);
+        await registry.StartAsync(CancellationToken.None);
+
+        var invalid = new Dictionary<string, TCodeAxisSettings> { ["L0"] = new(Minimum: 0.9, Maximum: 0.2) };
+        Assert.Equal(OutputTargetOperationStatus.Invalid, (await registry.CreateAsync(new(
+            "invalid", "Invalid", "file", "invalid.tcode", TCodeAxes: invalid))).Status);
+        Assert.Equal(OutputTargetOperationStatus.Invalid, (await registry.CreateAsync(new(
+            "bad-digits", "Bad digits", "file", "invalid.tcode", TCodeOutputPrecision: 9))).Status);
+        Assert.Equal(OutputTargetOperationStatus.Invalid, (await registry.CreateAsync(new(
+            "not-tcode", "Not TCode", "buttplug", "ws://localhost:12345", TCodeOutputPrecision: 3))).Status);
+        Assert.Equal(OutputTargetOperationStatus.Invalid, (await registry.CreateAsync(new(
+            "polled", "Polled", "file", "not-created.tcode", UpdateType: "PolledUpdate"))).Status);
+        Assert.Equal(OutputTargetOperationStatus.Invalid, (await registry.CreateAsync(new(
+            "not-tcode-timing", "Non-TCode timing", "buttplug", "ws://localhost:12345", OffloadElapsedTime: true))).Status);
+        var narrow = new Dictionary<string, TCodeAxisSettings>
+        {
+            ["L0"] = new(Minimum: 0.25, Maximum: 0.75), ["R0"] = new(Enabled: false)
+        };
+        var wide = new Dictionary<string, TCodeAxisSettings> { ["L0"] = new(Minimum: 0, Maximum: 1) };
+        Assert.True((await registry.CreateAsync(new("narrow", "Narrow", "file", "narrow.tcode", TCodeAxes: narrow, TCodeOutputPrecision: 3))).Target!.Connected);
+        Assert.True((await registry.CreateAsync(new("wide", "Wide", "file", "wide.tcode", TCodeAxes: wide, SendDirtyValuesOnly: true, OffloadElapsedTime: true, UpdateType: "FixedUpdate"))).Target!.Connected);
+        var values = new Dictionary<string, double> { ["L0"] = 1, ["R0"] = 0.5 };
+        Assert.Equal(2, registry.PublishPose(new(TimeSpan.Zero, values)));
+
+        async Task<string> ReadWire(string id)
+        {
+            var outputPath = Path.Combine(storage.LogsRoot, $"{id}.tcode");
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                var text = await File.ReadAllTextAsync(outputPath);
+                if (text.EndsWith('\n')) return text;
+                await Task.Delay(10);
+            }
+            return string.Empty;
+        }
+        var narrowWire = await ReadWire("narrow");
+        var wideWire = await ReadWire("wide");
+        var l0 = DeviceAxis.IsInitialized ? DeviceAxis.Parse("L0") : null;
+        Assert.StartsWith("L0749", narrowWire);
+        Assert.DoesNotContain("R0", narrowWire, StringComparison.Ordinal);
+        Assert.StartsWith(l0 is null ? "L0999" : DeviceAxis.ToString(l0, 1), wideWire);
+        Assert.Contains("R0500", wideWire, StringComparison.Ordinal);
+        Assert.Equal(1, values["L0"]);
+
+        await registry.StopAsync(CancellationToken.None);
+        await using var restarted = new OutputTargetRegistry(storage, engine,
+            NullLogger<OutputTargetRegistry>.Instance);
+        await restarted.StartAsync(CancellationToken.None);
+        var narrowAfterRestart = Assert.Single(restarted.List(), target => target.Id == "narrow");
+        Assert.Equal(3, narrowAfterRestart.TCodeOutputPrecision);
+        var wideAfterRestart = Assert.Single(restarted.List(), target => target.Id == "wide");
+        Assert.Null(wideAfterRestart.TCodeOutputPrecision);
+        Assert.True(wideAfterRestart.SendDirtyValuesOnly);
+        Assert.True(wideAfterRestart.OffloadElapsedTime);
+        Assert.Equal("FixedUpdate", wideAfterRestart.UpdateType);
+        var saved = narrowAfterRestart.TCodeAxes!;
+        Assert.False(saved["R0"].Enabled);
+        Assert.Equal(0.25, saved["L0"].Minimum);
     }
 
     [Fact]
@@ -1141,10 +1213,13 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
                 (await registry.PlayAsync("jellyfin")).Status);
             Assert.Equal(MediaSourceOperationStatus.Success,
                 (await registry.PauseAsync("jellyfin")).Status);
-            Assert.Equal(MediaSourceOperationStatus.Success,
-                (await registry.SeekAsync("jellyfin", TimeSpan.FromSeconds(4))).Status);
+            var beforeSeek = registry.GetClock("jellyfin")!;
+            var nearby = TimeSpan.FromSeconds(beforeSeek.State.PositionSeconds + 0.05);
+            Assert.Equal(MediaSourceOperationStatus.Success, (await registry.SeekAsync("jellyfin", nearby)).Status);
+            Assert.Equal(beforeSeek.SeekRevision + 1, registry.GetClock("jellyfin")!.SeekRevision);
             Assert.Equal(MediaSourceOperationStatus.Invalid,
                 (await registry.SeekAsync("jellyfin", TimeSpan.FromSeconds(-1))).Status);
+            Assert.Equal(beforeSeek.SeekRevision + 1, registry.GetClock("jellyfin")!.SeekRevision);
             var updated = await registry.UpdateAsync("jellyfin", new MediaSourceDefinition(
                 "jellyfin", "Renamed Jellyfin", "jellyfin", "https://media.example.local",
                 DeviceId: "browser-1"));
@@ -1278,6 +1353,112 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
     }
 
     [Fact]
+    public async Task Named_HTTP_route_keeps_polled_TCP_connections_independent_from_fixed_and_from_reconnects()
+    {
+        using var temp = new TemporaryDirectory();
+        using var factory = _factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            services.AddSingleton(new StorageOptions
+            {
+                ConfigRoot = Path.Combine(temp.Path, "config"),
+                LogsRoot = Path.Combine(temp.Path, "logs"),
+                ScriptsRoot = Path.Combine(temp.Path, "scripts")
+            });
+            services.AddSingleton(new ScriptCatalog(Path.Combine(temp.Path, "scripts")));
+        }));
+        using var client = factory.CreateClient();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var endpoint = listener.LocalEndpoint.ToString();
+        const string script = "polled-fixture.funscript";
+        const string content = """
+            {"actions":[{"at":1000,"pos":20},{"at":1500,"pos":90},{"at":1750,"pos":10},{"at":2250,"pos":50}]}
+            """;
+        async Task AssertPost(string path, object? value = null, HttpStatusCode expected = HttpStatusCode.OK)
+        {
+            using var response = await client.PostAsJsonAsync(path, value, token);
+            Assert.True(response.StatusCode == expected, $"{path}: {response.StatusCode}: {await response.Content.ReadAsStringAsync(token)}");
+        }
+        Task Seek(double time) => AssertPost("/api/v1/player/seek", new { positionSeconds = time });
+        async Task Route(string mode, params string[] targets)
+        {
+            using var response = await client.PutAsJsonAsync("/api/v1/runtime/routes", new
+            {
+                routes = new[] { new { sourceId = "polled-clock", outputIds = targets, scriptId = mode == "manual" ? script : null,
+                    scriptMatchMode = mode, syncOnScriptResourceChanged = false } }
+            }, token);
+            response.EnsureSuccessStatusCode();
+        }
+        async Task Quiet(Task<string?> line)
+        {
+            await Assert.ThrowsAsync<TimeoutException>(() => line.WaitAsync(TimeSpan.FromMilliseconds(200), token));
+        }
+        const string outputs = "/api/v1/output-targets";
+        await AssertPost("/api/v1/scripts", new { id = script, content }, HttpStatusCode.Created);
+        await AssertPost("/api/v1/scripts/load", new { name = "global-guard", content = new
+        { actions = new[] { new { at = 0, pos = 5 }, new { at = 4000, pos = 5 } } } });
+        await AssertPost("/api/v1/media-sources", new { id = "polled-clock", name = "Polled clock", kind = "internal" }, HttpStatusCode.Created);
+        await AssertPost(outputs, new { id = "invalid-timing", name = "Invalid", protocol = "tcp", endpoint,
+            updateType = "PolledUpdate", offloadElapsedTime = true }, HttpStatusCode.BadRequest);
+        foreach (var (id, min, max) in new[] { ("polled-a", .2, .8), ("polled-b", 0d, 1d) })
+            await AssertPost(outputs, new { id, name = id, protocol = "tcp", endpoint, updateType = "PolledUpdate",
+                tcodeAxes = new { L0 = new { minimum = min, maximum = max } }, tcodeOutputPrecision = 4 }, HttpStatusCode.Created);
+        using var peerA = await listener.AcceptTcpClientAsync(token);
+        using var peerB = await listener.AcceptTcpClientAsync(token);
+        using var readA = new StreamReader(peerA.GetStream());
+        using var readB = new StreamReader(peerB.GetStream());
+        var firstA = readA.ReadLineAsync(token).AsTask();
+        var firstB = readB.ReadLineAsync(token).AsTask();
+        await AssertPost(outputs, new { id = "fixed", name = "Fixed", protocol = "file", endpoint = "fixed.tcode",
+            offloadElapsedTime = true }, HttpStatusCode.Created);
+        await Route("global", "polled-a", "polled-b", "fixed");
+        await Seek(.99);
+        await Quiet(firstA);
+        Assert.False(firstB.IsCompleted);
+        await Route("manual", "polled-a", "polled-b", "fixed");
+        await Quiet(firstA); // unavailable first segment duration is not sent as I0.
+        Assert.False(firstB.IsCompleted);
+        await Seek(1.01);
+        Assert.Equal("L07399I500", await firstA);
+        Assert.Equal("L08999I500", await firstB);
+        var nextB = readB.ReadLineAsync(token).AsTask();
+        await AssertPost($"{outputs}/polled-a/disconnect");
+        await AssertPost($"{outputs}/polled-a/connect");
+        using var peerReconnect = await listener.AcceptTcpClientAsync(token);
+        using var readReconnect = new StreamReader(peerReconnect.GetStream());
+        var nextA = readReconnect.ReadLineAsync(token).AsTask();
+        await Seek(1.10); // same segment: reconnect does not replay the previous destination.
+        await Quiet(nextA);
+        Assert.False(nextB.IsCompleted);
+        await Seek(1.51);
+        Assert.Equal("L02600I250", await nextA);
+        Assert.Equal("L01000I250", await nextB);
+
+        var afterRemoval = readReconnect.ReadLineAsync(token).AsTask();
+        await Route("manual", "polled-b", "fixed");
+        await Seek(1.76);
+        Assert.Equal("L05000I500", await readB.ReadLineAsync(token));
+        await Quiet(afterRemoval);
+        var state = await client.GetFromJsonAsync<OutputTargetResponse[]>(outputs, token);
+        var a = Assert.Single(state!, target => target.Id == "polled-a");
+        var b = Assert.Single(state!, target => target.Id == "polled-b");
+        Assert.Equal("PolledUpdate", a.UpdateType);
+        Assert.Equal(1, a.Reconnects);
+        Assert.Equal(2, a.SentFrames);
+        Assert.Equal(3, b.SentFrames);
+        Assert.Equal(0, a.FailedFrames + b.FailedFrames);
+        Assert.True(Assert.Single(state!, target => target.Id == "fixed").SentFrames > 0);
+        var fixedText = await File.ReadAllTextAsync(Path.Combine(temp.Path, "logs", "fixed.tcode"), token);
+        Assert.Contains("L0", fixedText);
+        Assert.DoesNotContain('I', fixedText);
+        using var saved = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(temp.Path, "config", "output-targets.json"), token));
+        Assert.Equal("PolledUpdate", Assert.Single(saved.RootElement.EnumerateArray(), item =>
+            item.GetProperty("id").GetString() == "polled-a").GetProperty("updateType").GetString());
+    }
+
+    [Fact]
     public async Task Runtime_routes_persist_one_to_many_and_reject_many_to_one()
     {
         var previousConfig = Environment.GetEnvironmentVariable("MFP_CONFIG_ROOT");
@@ -1335,7 +1516,9 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
                         outputIds = new[] { "route-output-a", "route-output-b" },
                         loopEnabled = true,
                         scriptId = "route-script.funscript",
-                        scriptMatchMode = "manual"
+                        scriptMatchMode = "manual",
+                        syncOnScriptResourceChanged = false,
+                        detachedScriptAxes = new[] { "r0", "R0" }
                     }
                 }
             });
@@ -1345,8 +1528,18 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
             Assert.True(route.GetProperty("loopEnabled").GetBoolean());
             Assert.Equal("route-script.funscript", route.GetProperty("scriptId").GetString());
             Assert.Equal("manual", route.GetProperty("scriptMatchMode").GetString());
+            Assert.False(route.GetProperty("syncOnScriptResourceChanged").GetBoolean());
+            Assert.Equal("R0", Assert.Single(route.GetProperty("detachedScriptAxes").EnumerateArray()).GetString());
             Assert.Equal(2, route.GetProperty("outputIds").GetArrayLength());
-            Assert.True(File.Exists(Path.Combine(configRoot, "runtime-routes.json")));
+            using (var savedFile = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(configRoot, "runtime-routes.json"))))
+                Assert.False(savedFile.RootElement[0].GetProperty("syncOnScriptResourceChanged").GetBoolean());
+
+            var invalidDetach = await client.PutAsJsonAsync("/api/v1/runtime/routes", new
+            {
+                routes = new[] { new { sourceId = "route-source-a", outputIds = new[] { "route-output-a" },
+                    scriptId = "route-script.funscript", scriptMatchMode = "manual", detachedScriptAxes = new[] { "R99" } } }
+            });
+            Assert.Equal(HttpStatusCode.Conflict, invalidDetach.StatusCode);
 
             var missingScript = await client.PutAsJsonAsync("/api/v1/runtime/routes", new
             {
@@ -1370,6 +1563,7 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
             Assert.Equal(HttpStatusCode.NoContent,
                 (await client.DeleteAsync("/api/v1/output-targets/route-output-b")).StatusCode);
             var afterOutputDelete = await client.GetFromJsonAsync<JsonElement>("/api/v1/runtime/routes");
+            Assert.False(afterOutputDelete[0].GetProperty("syncOnScriptResourceChanged").GetBoolean());
             Assert.Equal(new[] { "route-output-a" }, afterOutputDelete[0].GetProperty("outputIds")
                 .EnumerateArray().Select(item => item.GetString()).ToArray());
 
@@ -1400,10 +1594,13 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
         var evaluator = new RuntimeScriptEvaluator(catalog,
             NullLogger<RuntimeScriptEvaluator>.Instance);
 
-        Assert.True(evaluator.TryEvaluate("source-script.funscript", TimeSpan.FromSeconds(0.25),
-            new Dictionary<string, MultiFunPlayer.Application.AxisConfiguration>(), out var first));
-        Assert.True(evaluator.TryEvaluate("source-script.funscript", TimeSpan.FromSeconds(0.75),
-            new Dictionary<string, MultiFunPlayer.Application.AxisConfiguration>(), out var second));
+        // Isolate the media-clock assertion from the production PCHIP default.
+        var axes = new Dictionary<string, AxisConfiguration>
+        {
+            ["L0"] = new("L0", Interpolation: InterpolationType.Linear)
+        };
+        Assert.True(evaluator.TryEvaluate("source-script.funscript", TimeSpan.FromSeconds(0.25), axes, out var first));
+        Assert.True(evaluator.TryEvaluate("source-script.funscript", TimeSpan.FromSeconds(0.75), axes, out var second));
 
         Assert.InRange(first.Values["L0"], 0.249, 0.251);
         Assert.InRange(second.Values["L0"], 0.749, 0.751);
@@ -1498,6 +1695,71 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
         var route = Assert.Single(saved.Routes!);
         Assert.Equal("remote.funscript", route.ScriptId);
         Assert.Equal("exact", route.ScriptMatchMode);
+    }
+
+    [Fact]
+    public async Task Internal_routed_short_seek_uses_sync_instead_of_jumping_to_the_new_value()
+    {
+        DeviceAxis.InitializeDefaults();
+        using var temp = new TemporaryDirectory();
+        var storage = new StorageOptions
+        {
+            ConfigRoot = Path.Combine(temp.Path, "config"),
+            LogsRoot = Path.Combine(temp.Path, "logs")
+        };
+        var catalog = new ScriptCatalog(Path.Combine(temp.Path, "scripts"));
+        Assert.True(catalog.TryWrite("step.funscript",
+            """{"actions":[{"at":0,"pos":20},{"at":510,"pos":20},{"at":540,"pos":80},{"at":1000,"pos":80}]}""",
+            overwrite: false, out _, out _, out _));
+        using var engine = new HeadlessPlayerEngine();
+        engine.SetAxisConfiguration(new AxisConfiguration("L0", Interpolation: InterpolationType.Linear));
+        engine.Seek(TimeSpan.FromSeconds(0.5));
+        await using var sources = new MediaSourceRegistry(storage, NullLogger<MediaSourceRegistry>.Instance);
+        await using var outputs = new OutputTargetRegistry(storage, engine, NullLogger<OutputTargetRegistry>.Instance);
+        await sources.StartAsync(CancellationToken.None);
+        await outputs.StartAsync(CancellationToken.None);
+        Assert.Equal(MediaSourceOperationStatus.Success, (await sources.CreateAsync(
+            new MediaSourceDefinition("internal", "Clock", "internal", ""))).Status);
+        Assert.Equal(OutputTargetOperationStatus.Success, (await outputs.CreateAsync(
+            new OutputTargetDefinition("wire", "File wire", "file", "wire.tcode"))).Status);
+        await using var routes = new RuntimeRoutingRegistry(storage, sources, outputs, catalog,
+            new RuntimeScriptMatcher(catalog), NullLogger<RuntimeRoutingRegistry>.Instance);
+        await routes.StartAsync(CancellationToken.None);
+        Assert.Equal(RuntimeRoutingOperationStatus.Success, (await routes.SetAsync([
+            new RuntimeSourceRouteDefinition("internal", ["wire"], ScriptId: "step.funscript", ScriptMatchMode: "manual")])).Status);
+        using var ticker = new RuntimeRouteTicker(routes, sources, outputs, engine,
+            new RuntimeScriptEvaluator(catalog, NullLogger<RuntimeScriptEvaluator>.Instance),
+            new ConfigurationBuilder().Build(), NullLogger<RuntimeRouteTicker>.Instance);
+        var output = Path.Combine(storage.LogsRoot, "wire.tcode");
+        async Task<string[]> WaitForLines(int count)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            while (true)
+            {
+                var contents = await File.ReadAllTextAsync(output, timeout.Token);
+                var lines = contents.Split('\n').SkipLast(1).ToArray();
+                if (lines.Length >= count) return lines;
+                await Task.Delay(5, timeout.Token);
+            }
+        }
+
+        await ticker.StartAsync(CancellationToken.None);
+        try
+        {
+            var before = await WaitForLines(1);
+            Assert.StartsWith("L02000", before[0]);
+            var revision = engine.Current.SeekRevision;
+            engine.Seek(TimeSpan.FromSeconds(0.55));
+            Assert.Equal(revision + 1, engine.Current.SeekRevision);
+            var after = await WaitForLines(before.Length + 1);
+            // First post-seek frame is close to 20%; without the explicit seek it jumps to 80%.
+            Assert.StartsWith("L02", after[before.Length]);
+            Assert.DoesNotContain(after, line => line.StartsWith("L08000", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await ticker.StopAsync(CancellationToken.None);
+        }
     }
 
     [Fact]
@@ -1700,6 +1962,62 @@ public sealed class ServerApiTests : IClassFixture<WebApplicationFactory<MultiFu
         var axes = status.GetProperty("axes");
         Assert.True(axes.TryGetProperty("L0", out _));
         Assert.True(axes.TryGetProperty("R2", out _));
+    }
+
+    [Fact]
+    public async Task Axis_motion_policies_round_trip_and_reject_invalid_configuration()
+    {
+        var previousConfig = Environment.GetEnvironmentVariable("MFP_CONFIG_ROOT");
+        using var temp = new TemporaryDirectory();
+        Environment.SetEnvironmentVariable("MFP_CONFIG_ROOT", Path.Combine(temp.Path, "config"));
+        try
+        {
+            using (var factory = new WebApplicationFactory<MultiFunPlayer.Server.Program>())
+            using (var client = factory.CreateClient())
+            {
+                var good = new { axis = "R0", smartLimitInputAxis = " l0 ", smartLimitMode = "Speed",
+                    autoHomeEnabled = true, autoHomeInsideScript = true, autoHomeDelay = .1,
+                    autoHomeDuration = .2, autoHomeTarget = .25, smartLimitTarget = 0.37, smartLimitPoints = new[] { new { x = 12.5, y = 97 }, new { x = 72.5, y = 4 } } };
+                using var response = await client.PutAsJsonAsync("/api/v1/device-axes/R0", good);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                using var unknown = await client.PutAsJsonAsync("/api/v1/device-axes/R0",
+                    new { smartLimitInputAxis = "R99" });
+                Assert.Equal(HttpStatusCode.BadRequest, unknown.StatusCode);
+                using var invalid = await client.PutAsJsonAsync("/api/v1/device-axes/R0",
+                    new { smartLimitPoints = good.smartLimitPoints.Reverse() });
+                Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            }
+            using var restarted = new WebApplicationFactory<MultiFunPlayer.Server.Program>();
+            using var restartedClient = restarted.CreateClient();
+            var axes = await restartedClient.GetFromJsonAsync<JsonElement>("/api/v1/device-axes");
+            var r0 = axes.EnumerateArray().Single(axis => axis.GetProperty("axis").GetString() == "R0");
+            Assert.True(r0.GetProperty("autoHomeEnabled").GetBoolean());
+            Assert.True(r0.GetProperty("autoHomeInsideScript").GetBoolean());
+            Assert.Equal(.25, r0.GetProperty("autoHomeTarget").GetDouble());
+            Assert.Equal("L0", r0.GetProperty("smartLimitInputAxis").GetString());
+            Assert.Equal("Speed", r0.GetProperty("smartLimitMode").GetString());
+            Assert.Equal(0.37, r0.GetProperty("smartLimitTarget").GetDouble(), precision: 10);
+            Assert.Equal(12.5, r0.GetProperty("smartLimitPoints")[0].GetProperty("x").GetDouble());
+            Assert.Equal(4, r0.GetProperty("smartLimitPoints")[1].GetProperty("y").GetInt32());
+            using var cleared = await restartedClient.PutAsJsonAsync("/api/v1/device-axes/R0",
+                new { smartLimitInputAxis = "", smartLimitPoints = Array.Empty<object>() });
+            Assert.Equal(HttpStatusCode.OK, cleared.StatusCode);
+            var state = await cleared.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(JsonValueKind.Null, state.GetProperty("smartLimitInputAxis").ValueKind);
+            Assert.Equal(0, state.GetProperty("smartLimitPoints").GetArrayLength());
+            Assert.True(state.GetProperty("autoHomeInsideScript").GetBoolean());
+            using var insideDisabled = await restartedClient.PutAsJsonAsync("/api/v1/device-axes/R0",
+                new { autoHomeInsideScript = false });
+            Assert.Equal(HttpStatusCode.OK, insideDisabled.StatusCode);
+            var newState = await insideDisabled.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.True(newState.GetProperty("autoHomeEnabled").GetBoolean());
+            Assert.False(newState.GetProperty("autoHomeInsideScript").GetBoolean());
+            Assert.Equal(.25, newState.GetProperty("autoHomeTarget").GetDouble());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MFP_CONFIG_ROOT", previousConfig);
+        }
     }
 
     [Fact]

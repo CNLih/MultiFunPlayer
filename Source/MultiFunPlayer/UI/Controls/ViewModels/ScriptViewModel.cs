@@ -123,6 +123,7 @@ internal sealed class ScriptViewModel : Screen, IDeviceAxisValueProvider, IDispo
         const double mediaLoopUpdateInterval = 1d / 10d;
 
         var contexts = DeviceAxis.All.ToDictionary(a => a, a => new AxisStateUpdateContext(AxisModels[a]));
+        using var parityTrace = DesktopPlaybackTrace.TryStart();
 
         var uiUpdateTime = 0d;
         var mediaLoopUpdateTime = 0d;
@@ -171,6 +172,10 @@ internal sealed class ScriptViewModel : Screen, IDeviceAxisValueProvider, IDispo
 
                 dirty |= UpdateValuesInternal(axis, state, settings, context);
                 dirty |= CalculateFinalValue(axis, state, settings, context);
+                if (parityTrace?.Axis == axis)
+                    parityTrace.Capture(AxisKeyframes.TryGetValue(axis, out var keys) ? keys : null,
+                        MediaPosition, deltaTime, IsPlaying, PlaybackSpeed, context.RawScriptValue, context.Value,
+                        state.SyncTime > 0, context.IsAutoHoming, context.IsSpeedLimited);
             }
 
             foreach (var axis in DeviceAxis.All)
@@ -241,6 +246,8 @@ internal sealed class ScriptViewModel : Screen, IDeviceAxisValueProvider, IDispo
 
                     context.InsideGap = keyframes.IsGap(context.Index);
                     var scriptValue = MathUtils.Clamp01(keyframes.Interpolate(context.Index, axisPosition, settings.InterpolationType));
+                    if (parityTrace?.Axis == axis)
+                        context.RawScriptValue = scriptValue;
                     context.ScriptValue = MathUtils.Clamp01(axis.DefaultValue + (scriptValue - axis.DefaultValue) * settings.ScriptScale);
 
                     if (settings.InvertScript)
@@ -2267,6 +2274,7 @@ internal sealed class AxisStateUpdateContext(AxisModel model)
 
     public double Value { get; set; }
     public double ScriptValue { get; set; }
+    public double RawScriptValue { get; set; }
     public double TransitionValue { get; set; }
     public double MotionProviderValue { get; set; }
 
@@ -2300,6 +2308,7 @@ internal sealed class AxisStateUpdateContext(AxisModel model)
 
         Value = double.NaN;
         ScriptValue = double.NaN;
+        RawScriptValue = double.NaN;
         TransitionValue = double.NaN;
         MotionProviderValue = double.NaN;
 

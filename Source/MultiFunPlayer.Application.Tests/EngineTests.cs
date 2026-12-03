@@ -142,6 +142,162 @@ public sealed class EngineTests
     private static ScriptResource Resource(string name, IEnumerable<Keyframe> keyframes)
         => new(name, name + ".funscript", new KeyframeCollection(keyframes), new ChapterCollection(), new BookmarkCollection());
 
+    [Fact]
+    public void Live_clock_sampling_ignores_tick_phase_and_does_not_double_position_on_resume()
+    {
+        var clock = new FakeClock();
+        using var engine = new HeadlessPlayerEngine(clock);
+        engine.Load(Resource("stroke", [new(0, 0), new(2, 1)]), "L0");
+        engine.Seek(TimeSpan.FromMilliseconds(100));
+        engine.Play();
+        var revision = engine.Current.Revision;
+        clock.Advance(TimeSpan.FromMilliseconds(25));
+        Assert.Equal(TimeSpan.FromMilliseconds(125), engine.GetClockSample().Position);
+        Assert.Equal(TimeSpan.FromMilliseconds(100), engine.Current.Position);
+        Assert.Equal(revision, engine.Current.Revision);
+        engine.Pause();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(TimeSpan.FromMilliseconds(125), engine.GetClockSample().Position);
+        engine.Play();
+        clock.Advance(TimeSpan.FromMilliseconds(10));
+        Assert.Equal(TimeSpan.FromMilliseconds(135), engine.Tick().Position);
+    }
+
+    [Fact]
+    public void Natural_internal_wrap_preserves_overshoot_marks_timeline_and_does_not_override_pause()
+    {
+        var clock = new FakeClock();
+        using var engine = new HeadlessPlayerEngine(clock);
+        var sink = new RecordingSink();
+        using var registered = engine.AddSink(sink);
+        engine.Load(Resource("loop", [new(0, 0), new(.8, 1)]), "L0");
+        engine.SetLoopAtEnd(true);
+        engine.Play();
+        var initialRevision = engine.GetClockSample().SeekRevision;
+        for (var index = 1; index <= 100; index++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(807));
+            var snapshot = engine.Tick();
+            Assert.Equal(PlayerState.Playing, snapshot.State);
+            var expected = TimeSpan.FromMilliseconds(index * 7);
+            Assert.Equal(expected, engine.GetClockSample().Position);
+            Assert.InRange(Math.Abs(snapshot.Position.Ticks - expected.Ticks), 0, 1);
+            Assert.Equal(initialRevision + index, snapshot.SeekRevision);
+            Assert.True(sink.Frames[^1].StartsNewTimeline);
+        }
+        engine.Pause();
+        clock.Advance(TimeSpan.FromSeconds(10));
+        Assert.Equal(PlayerState.Paused, engine.Tick().State);
+        Assert.Equal(TimeSpan.FromMilliseconds(700), engine.Position);
+        engine.Play();
+        engine.SetLoopAtEnd(false);
+        clock.Advance(TimeSpan.FromMilliseconds(120));
+        Assert.Equal(PlayerState.Completed, engine.Tick().State);
+        Assert.Equal(TimeSpan.FromMilliseconds(800), engine.Position);
+        engine.SetLoopAtEnd(true);
+        Assert.Equal(PlayerState.Completed, engine.Tick().State);
+        engine.Stop();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(PlayerState.Stopped, engine.Tick().State);
+    }
+
+    [Theory]
+    [InlineData(1.1, 1.8)]
+    [InlineData(3.7, 3.9)]
+    [InlineData(3.7, 4.0)] // A segment ending at media end still wins over whole-clip looping/completion.
+    public void Internal_segment_wraps_100_times_and_does_not_publish_outside_the_range(double from, double to)
+    {
+        var clock = new FakeClock();
+        using var engine = new HeadlessPlayerEngine(clock);
+        var sink = new RecordingSink();
+        using var registration = engine.AddSink(sink);
+        engine.Load(Resource("clip", [new(0, 0), new(4, 1)]), "L0");
+        engine.SetLoopAtEnd(true);
+        Assert.True(engine.TrySetSegmentLoop(from, to));
+        var start = TimeSpan.FromSeconds(from);
+        var end = TimeSpan.FromSeconds(to);
+        Assert.Equal(start, engine.Position);
+        engine.Play();
+        sink.Frames.Clear();
+        var revision = engine.GetClockSample().SeekRevision;
+        var wraps = 0;
+        var suppressed = 0;
+        for (var tick = 0; tick < 10_000 && wraps < 100; tick++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+            var before = engine.GetRoutedClockSample();
+            var count = sink.Frames.Count;
+            var snapshot = engine.Tick();
+            Assert.Equal(PlayerState.Playing, snapshot.State);
+            if (snapshot.SeekRevision > revision)
+            {
+                Assert.Equal(revision + 1, snapshot.SeekRevision);
+                revision = snapshot.SeekRevision;
+                wraps++;
+                Assert.True(before.Position >= end);
+                Assert.InRange(Math.Abs((snapshot.Position - start).Ticks), 0, 1);
+                Assert.Equal(count + 1, sink.Frames.Count);
+                Assert.True(sink.Frames[^1].StartsNewTimeline);
+            }
+            else if (before.Position >= end)
+            {
+                Assert.False(before.OutputAllowed);
+                Assert.Equal(count, sink.Frames.Count);
+                suppressed++;
+            }
+        }
+        Assert.Equal(100, wraps);
+        Assert.True(suppressed > 0);
+        Assert.All(sink.Frames, frame => Assert.True(frame.Position >= start && frame.Position < end));
+        engine.Pause();
+        clock.Advance(TimeSpan.FromSeconds(15));
+        Assert.Equal(revision, engine.Tick().SeekRevision);
+        Assert.NotNull(engine.GetSegmentLoop());
+        engine.Seek(TimeSpan.Zero);
+        Assert.Null(engine.GetSegmentLoop());
+    }
+
+    [Fact]
+    public void Segment_invalid_replacement_does_not_clear_and_media_lifecycle_does()
+    {
+        using var engine = new HeadlessPlayerEngine(new FakeClock());
+        var media = Resource("clip", [new(0, 0), new(4, 1)]);
+        Assert.False(engine.TrySetSegmentLoop(1, 2));
+        engine.Load(media, "L0");
+        Assert.True(engine.TrySetSegmentLoop(1, 2));
+        Assert.False(engine.TrySetSegmentLoop(2, 4.5));
+        Assert.False(engine.TrySetSegmentLoop(1, 1 + 1e-12));
+        Assert.Equal((1d, 2d), engine.GetSegmentLoop());
+        engine.Stop();
+        Assert.Null(engine.GetSegmentLoop());
+        Assert.True(engine.TrySetSegmentLoop(1, 2));
+        engine.Load(media, "L0");
+        Assert.Null(engine.GetSegmentLoop());
+    }
+
+    [Fact]
+    public void Internal_segment_publication_revalidates_in_flight_samples()
+    {
+        var clock = new FakeClock();
+        using var engine = new HeadlessPlayerEngine(clock);
+        engine.Load(Resource("clip", [new(0, 0), new(4, 1)]), "L0");
+        engine.Play();
+        var old = engine.GetRoutedClockSample();
+        Assert.True(engine.TrySetSegmentLoop(.5, .75));
+        Assert.False(engine.CanPublishRoutedClockSample(old.Position, old.State, old.SeekRevision, old.SegmentRevision, false));
+        var current = engine.GetRoutedClockSample();
+        bool AllowsCurrent() => engine.CanPublishRoutedClockSample(current.Position, current.State, current.SeekRevision, current.SegmentRevision, true);
+        Assert.True(AllowsCurrent());
+        var oldSnapshot = engine.Current;
+        clock.Advance(TimeSpan.FromMilliseconds(300));
+        Assert.False(AllowsCurrent());
+        Assert.False(engine.CanPublishSnapshot(oldSnapshot));
+        engine.Pause();
+        Assert.False(AllowsCurrent());
+        engine.ClearSegmentLoop();
+        Assert.False(AllowsCurrent());
+    }
+
     private sealed class FakeClock : IMediaClock
     {
         public TimeSpan Now { get; private set; }

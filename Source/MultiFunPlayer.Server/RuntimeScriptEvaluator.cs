@@ -53,8 +53,11 @@ public sealed class RuntimeScriptEvaluator
     {
         lock (_gate)
         {
-            _cache.Remove(scriptId);
-            _failed.Remove(scriptId);
+            var group = ScriptGroupKey(scriptId);
+            foreach (var cached in _cache.Keys.Where(key => SameGroup(key, group)).ToArray())
+                _cache.Remove(cached);
+            foreach (var failed in _failed.Keys.Where(key => SameGroup(key, group)).ToArray())
+                _failed.Remove(failed);
         }
         Changed?.Invoke();
     }
@@ -74,17 +77,46 @@ public sealed class RuntimeScriptEvaluator
                 return LogFailure(scriptId, "The script could not be parsed as a Funscript.");
 
             var tracks = new Dictionary<string, AxisScript>(StringComparer.OrdinalIgnoreCase);
-            AddTracks(tracks, result, scriptId);
-            foreach (var related in RelatedScriptIds(scriptId))
+            if (result.IsMultiAxis)
             {
-                if (related.Equals(scriptId, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (!_catalog.TryRead(related, out var sibling) || sibling is null)
-                    continue;
-                var siblingResult = FunscriptReader.Default.FromText(sibling.Script.Name,
-                    $"catalog/{sibling.Script.Id}", sibling.Content);
-                if (siblingResult.IsSuccess)
-                    AddTracks(tracks, siblingResult, related);
+                // An explicit multi-axis document owns the group, including
+                // intentionally absent tracks (desktop local lookup semantics).
+                AddTracks(tracks, result, scriptId);
+            }
+            else
+            {
+                var siblings = new List<(string Id, string Name, ScriptReaderResult Result)>();
+                foreach (var related in RelatedScriptIds(scriptId))
+                {
+                    if (related.Equals(scriptId, StringComparison.OrdinalIgnoreCase)
+                        || !_catalog.TryRead(related, out var sibling) || sibling is null)
+                        continue;
+                    var parsed = FunscriptReader.Default.FromText(sibling.Script.Name,
+                        $"catalog/{sibling.Script.Id}", sibling.Content);
+                    if (parsed.IsSuccess)
+                        siblings.Add((related, sibling.Script.Name, parsed));
+                }
+
+                var groupMulti = siblings.FirstOrDefault(item => item.Result.IsMultiAxis);
+                if (groupMulti.Result is not null)
+                    AddTracks(tracks, groupMulti.Result, groupMulti.Id);
+                else
+                {
+                    AddTracks(tracks, result, scriptId);
+                    var mediaName = ScriptGroupKey(scriptId).Name + ".funscript";
+                    foreach (var axis in DeviceAxis.All)
+                    {
+                        if (tracks.ContainsKey(axis.Name))
+                            continue;
+                        foreach (var sibling in DeviceAxisUtils.FindNamesMatchingAxis(axis, siblings, x => x.Name, mediaName))
+                        {
+                            if (sibling.Result.Resource is not { } resource)
+                                continue;
+                            tracks.Add(axis.Name, new AxisScript(axis.Name, resource, InterpolationType.Pchip));
+                            break;
+                        }
+                    }
+                }
             }
             if (tracks.Count == 0)
                 return LogFailure(scriptId, "The script contains no actions.");
@@ -103,6 +135,20 @@ public sealed class RuntimeScriptEvaluator
         }
     }
 
+
+    public bool TryGetResources(string scriptId, out IReadOnlyCollection<AxisScript> resources)
+    {
+        lock (_gate)
+        {
+            if (!_cache.TryGetValue(scriptId, out var evaluator) && !TryLoad(scriptId, out evaluator))
+            {
+                resources = [];
+                return false;
+            }
+            resources = evaluator!.Tracks;
+            return resources.Count > 0;
+        }
+    }
 
     public bool TryGetTracks(string scriptId, out IReadOnlyDictionary<string, KeyframeCollection> tracks)
     {
@@ -136,20 +182,27 @@ public sealed class RuntimeScriptEvaluator
 
     private IEnumerable<string> RelatedScriptIds(string scriptId)
     {
+        var group = ScriptGroupKey(scriptId);
+        return _catalog.List().Select(script => script.Id).Where(id => SameGroup(id, group))
+            .Order(StringComparer.OrdinalIgnoreCase).ThenBy(id => id, StringComparer.Ordinal);
+    }
+
+    private bool SameGroup(string scriptId, (string Directory, string Name) group)
+    {
+        var candidate = ScriptGroupKey(scriptId);
+        return string.Equals(candidate.Directory, group.Directory,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+            && string.Equals(candidate.Name, group.Name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private (string Directory, string Name) ScriptGroupKey(string scriptId)
+    {
         DeviceAxis.InitializeDefaults();
-        var normalized = scriptId.Replace('\\', '/');
-        var directory = Path.GetDirectoryName(normalized)?.Replace('\\', '/') ?? "";
-        var mediaBase = Path.GetFileNameWithoutExtension(DeviceAxisUtils.GetBaseNameWithExtension(Path.GetFileName(normalized)));
-        foreach (var script in _catalog.List())
-        {
-            var other = script.Id.Replace('\\', '/');
-            var otherDirectory = Path.GetDirectoryName(other)?.Replace('\\', '/') ?? "";
-            if (!string.Equals(directory, otherDirectory, StringComparison.OrdinalIgnoreCase))
-                continue;
-            var otherBase = Path.GetFileNameWithoutExtension(DeviceAxisUtils.GetBaseNameWithExtension(script.Name));
-            if (string.Equals(otherBase, mediaBase, StringComparison.OrdinalIgnoreCase))
-                yield return script.Id;
-        }
+        var normalized = _catalog.ActualLocationKey(scriptId);
+        var separator = normalized.LastIndexOf('/');
+        var directory = normalized[..(separator + 1)];
+        var baseName = DeviceAxisUtils.GetBaseNameWithExtension(normalized[(separator + 1)..]);
+        return (directory, Path.GetFileNameWithoutExtension(baseName));
     }
 
     private bool LogFailure(string scriptId, string reason)

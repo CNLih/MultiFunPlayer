@@ -24,6 +24,18 @@ namespace MultiFunPlayer.Infrastructure.Tests;
 
 public sealed class InfrastructureTests
 {
+    [Theory]
+    [InlineData(3, "L0999I10 L1000I10\n")]
+    [InlineData(4, "L09999I10 L10005I10\n")]
+    public void TCode_explicit_precision_matches_desktop_rounding(int digits, string expected)
+    {
+        var frame = new OutputFrame(TimeSpan.Zero,
+            new Dictionary<string, double> { ["L0"] = 1, ["L1"] = .0005 }, 10);
+        Assert.Equal(expected, TCodeFormatter.Format(frame, new() { OutputPrecision = digits }));
+        Assert.DoesNotContain("I10", TCodeFormatter.Format(frame, new()
+            { OutputPrecision = digits, OffloadElapsedTime = true }));
+    }
+
     [Fact]
     public async Task RootedStoreRejectsPathTraversal()
     {
@@ -32,6 +44,19 @@ public sealed class InfrastructureTests
 
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => store.ReadTextAsync("../outside.json"));
         Assert.Throws<ArgumentException>(() => store.Resolve(Path.Combine(temp.Path, "outside.json")));
+    }
+
+    [Fact]
+    public async Task CreateOnlyJsonPreservesExistingConfiguration()
+    {
+        using var temp = new TemporaryDirectory();
+        var store = new RootedFileStore(temp.Path);
+        const string path = "output-targets.json";
+        var original = new SampleSettings("operator", 42);
+        await store.CreateJsonAsync(path, original);
+        await Assert.ThrowsAsync<IOException>(() => store.CreateJsonAsync(path, new SampleSettings("imported", 0)));
+        Assert.Equal(original, await store.ReadJsonAsync<SampleSettings>(path));
+        Assert.Single(Directory.GetFiles(temp.Path));
     }
 
     [Fact]
@@ -98,6 +123,76 @@ public sealed class InfrastructureTests
     }
 
     [Fact]
+    public async Task TCode_fixed_dirty_filter_is_per_axis_precision_aware_and_reseeds_on_boundary()
+    {
+        await using var transport = new GatedFrameTransport();
+        transport.Release.SetResult();
+        await using var sink = new TCodeOutputSink(transport,
+            formatting: new() { OutputPrecision = 4, OffloadElapsedTime = true }, sendDirtyValuesOnly: true);
+        OutputFrame Frame(double l0, double r0) => new(TimeSpan.Zero,
+            new Dictionary<string, double> { ["L0"] = l0, ["R0"] = r0 }, 10);
+        sink.Publish(Frame(.2, .4));
+        Assert.Equal("L02000 R04000\n", await transport.ReadFrameAsync());
+        sink.Publish(Frame(.20005, .4)); // below one configured unit
+        sink.Publish(Frame(.2, .45));
+        Assert.Equal("R04500\n", await transport.ReadFrameAsync());
+        sink.Publish(Frame(.2, .45) with { StartsNewTimeline = true });
+        Assert.Equal("L02000 R04500\n", await transport.ReadFrameAsync());
+        sink.Publish(new OutputFrame(TimeSpan.Zero, new Dictionary<string, double> { ["R0"] = .45 }, 10));
+        sink.Publish(Frame(.2, .45)); // L0 reappeared after detaching
+        Assert.Equal("L02000\n", await transport.ReadFrameAsync());
+    }
+
+    [Fact]
+    public async Task Polled_mailbox_keeps_the_latest_pending_event_per_axis_without_blocking_another_connection()
+    {
+        await using var slowTransport = new GatedFrameTransport();
+        await using var fastTransport = new GatedFrameTransport();
+        fastTransport.Release.SetResult();
+        await using var slow = new PolledTCodeOutputSink(slowTransport, outputPrecision: 4);
+        await using var fast = new PolledTCodeOutputSink(fastTransport, outputPrecision: 4);
+        var first = PolledFrame(new PolledAxisEvent("L0", PolledAxisEventKind.Script, .2, .5));
+        slow.Publish(first);
+        await slowTransport.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        slow.Publish(PolledFrame(new PolledAxisEvent("L0", PolledAxisEventKind.Script, .3, .15),
+            new("R0", PolledAxisEventKind.Script, .35, .1)));
+        slow.Publish(PolledFrame(new PolledAxisEvent("L0", PolledAxisEventKind.Script, .8, .25),
+            new("R0", PolledAxisEventKind.Script, .5, .35)));
+        fast.Publish(PolledFrame(new PolledAxisEvent("L0", PolledAxisEventKind.Script, .6, .3)));
+        Assert.Equal("L05999I300\n", await fastTransport.ReadFrameAsync());
+        Assert.Equal(2, slow.SupersededFrames);
+        slowTransport.Release.SetResult();
+        Assert.Equal("L02000I500\n", await slowTransport.ReadFrameAsync()); // already submitted
+        Assert.Equal("L07999I250\n", await slowTransport.ReadFrameAsync());
+        Assert.Equal("R05000I350\n", await slowTransport.ReadFrameAsync());
+    }
+
+    [Fact]
+    public async Task Polled_mailbox_drops_old_timeline_expired_and_superseded_non_commands_before_submission()
+    {
+        var clock = new ManualOutputTime();
+        await using var transport = new GatedFrameTransport();
+        await using var sink = new PolledTCodeOutputSink(transport, outputPrecision: 4, timeProvider: clock);
+        sink.Publish(PolledFrame(new PolledAxisEvent("L0", PolledAxisEventKind.Script, .2, .1)));
+        await transport.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        sink.Publish(PolledFrame(new PolledAxisEvent("L0", PolledAxisEventKind.Script, .3, .1),
+            new("R0", PolledAxisEventKind.Script, .4, .1)));
+        sink.Publish(PolledFrame() with { StartsNewTimeline = true });
+        sink.Publish(PolledFrame(new PolledAxisEvent("R0", PolledAxisEventKind.Script, .4, .1)));
+        sink.Publish(PolledFrame(new PolledAxisEvent("R0", PolledAxisEventKind.Script, .5, null))); // no duration is not I0
+        sink.Publish(PolledFrame(new PolledAxisEvent("L0", PolledAxisEventKind.Script, .3, .1)));
+        clock.Advance(TimeSpan.FromMilliseconds(300));
+        sink.Publish(PolledFrame(new PolledAxisEvent("R0", PolledAxisEventKind.AutoHome, .5, 0)));
+        transport.Release.SetResult();
+        Assert.Equal("L02000I100\n", await transport.ReadFrameAsync());
+        Assert.Equal("R05000I0\n", await transport.ReadFrameAsync()); // explicit zero accepted
+        Assert.Equal(4, sink.SupersededFrames);
+    }
+
+    private static OutputFrame PolledFrame(params PolledAxisEvent[] events)
+        => new(TimeSpan.Zero, new Dictionary<string, double>()) { PolledAxisEvents = events };
+
+    [Fact]
     public void RateLimitedSinkInjectsUpdateRateIntervalIntoInnerSink()
     {
         OutputFrame? captured = null;
@@ -161,16 +256,91 @@ public sealed class InfrastructureTests
         Assert.Equal(3, recording.Positions.Count);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5)]
+    public async Task Live_TCode_discards_expired_backlog_after_transport_recovers(int blockedSeconds)
+    {
+        var time = new ManualOutputTime();
+        await using var transport = new GatedFrameTransport();
+        await using var sink = new TCodeOutputSink(transport, queueCapacity: 3,
+            maximumFrameAge: TimeSpan.FromMilliseconds(250), timeProvider: time);
+        var first = Pose(0.1);
+        var resume = Pose(0.8);
+        sink.Publish(first);
+        await transport.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        foreach (var sample in new[] { 0.2, 0.3, 0.4, 0.5 })
+            sink.Publish(Pose(sample));
+        time.Advance(TimeSpan.FromSeconds(blockedSeconds));
+        sink.Publish(resume);
+        transport.Release.TrySetResult();
+        Assert.Equal(TCodeFormatter.Format(first), await transport.ReadFrameAsync()); // Already in flight.
+        Assert.Equal(TCodeFormatter.Format(resume), await transport.ReadFrameAsync());
+        Assert.Equal(4, sink.SupersededFrames);
+        Assert.Null(sink.LastError);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task New_timeline_discards_pending_live_frames_before_their_deadline(bool explicitFrame)
+    {
+        await using var transport = new GatedFrameTransport();
+        await using var sink = new TCodeOutputSink(transport, queueCapacity: 5,
+            maximumFrameAge: TimeSpan.FromMilliseconds(250), timeProvider: new ManualOutputTime());
+        var first = Pose(0.1);
+        var resume = Pose(0.8);
+        sink.Publish(first);
+        await transport.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        sink.Publish(Pose(0.2));
+        sink.Publish(Pose(0.3));
+        // Neither an empty seek frame nor a lost source should emit a pose.
+        if (explicitFrame)
+            sink.Publish(new OutputFrame(TimeSpan.Zero, new Dictionary<string, double>()) { StartsNewTimeline = true });
+        else
+            sink.InvalidateTimeline();
+        sink.Publish(resume);
+        transport.Release.TrySetResult();
+        Assert.Equal(TCodeFormatter.Format(first), await transport.ReadFrameAsync());
+        Assert.Equal(TCodeFormatter.Format(resume), await transport.ReadFrameAsync());
+        Assert.Equal(2, sink.SupersededFrames);
+    }
+
+    private static OutputFrame Pose(double value)
+        => new(TimeSpan.Zero, new Dictionary<string, double> { ["L0"] = value });
+
+    [Fact]
+    public void Rate_limiter_forwards_a_boundary_at_the_same_media_position()
+    {
+        var frames = new List<OutputFrame>();
+        using var sink = new RateLimitedOutputSink(new ActionSink(frames.Add), 20);
+        var frame = Pose(0.5);
+        sink.Publish(frame);
+        sink.Publish(frame);
+        sink.Publish(frame with { StartsNewTimeline = true });
+        Assert.Equal(2, frames.Count);
+        Assert.Equal(1, sink.DroppedFrames);
+        Assert.True(frames[1].StartsNewTimeline);
+        Assert.Equal(50, frames[1].IntervalMilliseconds);
+        sink.InvalidateTimeline();
+        sink.Publish(frame);
+        Assert.Equal(3, frames.Count);
+        Assert.Equal(1, sink.DroppedFrames);
+    }
+
     [Fact]
     public void RateLimitedSink_samples_forward_progress_and_seeks()
     {
         var inner = new RecordingSink();
-        using var sink = new RateLimitedOutputSink(inner, 2);
+        var clock = new ManualOutputTime();
+        using var sink = new RateLimitedOutputSink(inner, 2, timeProvider: clock);
 
         sink.Publish(FrameAt(0));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
         sink.Publish(FrameAt(0.25));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
         sink.Publish(FrameAt(0.5));
-        sink.Publish(FrameAt(0.4));
+        sink.Publish(FrameAt(0.4) with { StartsNewTimeline = true });
 
         Assert.Equal(new[] { 0d, 0.5d, 0.4d }, inner.Positions);
         Assert.Equal(3, sink.SentFrames);
@@ -186,13 +356,16 @@ public sealed class InfrastructureTests
     public void RateLimitedSink_tolerates_small_scheduler_jitter_at_the_rate_boundary()
     {
         var inner = new RecordingSink();
-        using var sink = new RateLimitedOutputSink(inner, 20);
+        var clock = new ManualOutputTime();
+        using var sink = new RateLimitedOutputSink(inner, 20, timeProvider: clock);
 
         sink.Publish(new OutputFrame(TimeSpan.Zero,
             new Dictionary<string, double> { ["L0"] = 0 }));
+        clock.Advance(TimeSpan.FromMilliseconds(46));
         // 46 ms is early by less than the documented 10% scheduler tolerance.
         sink.Publish(new OutputFrame(TimeSpan.FromMilliseconds(46),
             new Dictionary<string, double> { ["L0"] = 0.1 }));
+        clock.Advance(TimeSpan.FromMilliseconds(44));
         sink.Publish(new OutputFrame(TimeSpan.FromMilliseconds(90),
             new Dictionary<string, double> { ["L0"] = 0.2 }));
 
@@ -219,18 +392,116 @@ public sealed class InfrastructureTests
     public void RateLimitedSink_still_samples_when_target_rate_is_below_source_rate()
     {
         var inner = new RecordingSink();
-        using var sink = new RateLimitedOutputSink(inner, updateRateHz: 10, sourceRateHz: 20);
+        var clock = new ManualOutputTime();
+        using var sink = new RateLimitedOutputSink(inner, updateRateHz: 10, sourceRateHz: 20, timeProvider: clock);
 
         sink.Publish(new OutputFrame(TimeSpan.Zero,
             new Dictionary<string, double> { ["L0"] = 0 }));
+        clock.Advance(TimeSpan.FromMilliseconds(50));
         sink.Publish(new OutputFrame(TimeSpan.FromMilliseconds(50),
             new Dictionary<string, double> { ["L0"] = 0.05 }));
+        clock.Advance(TimeSpan.FromMilliseconds(50));
         sink.Publish(new OutputFrame(TimeSpan.FromMilliseconds(100),
             new Dictionary<string, double> { ["L0"] = 0.1 }));
 
         Assert.Equal(2, sink.SentFrames);
         Assert.Equal(1, sink.DroppedFrames);
         Assert.Equal(new[] { 0d, 0.1d }, inner.Positions);
+    }
+
+    [Theory]
+    [InlineData(0, 20)]
+    [InlineData(0.5, 20)]
+    [InlineData(1, 50)]
+    [InlineData(2, 20)]
+    [InlineData(2, 30)]
+    public void Rate_limiter_uses_target_cadence_independent_of_media_speed(double speed, int rate)
+    {
+        var frames = new List<OutputFrame>();
+        var clock = new ManualOutputTime();
+        using var sink = new RateLimitedOutputSink(new ActionSink(frames.Add), rate, 100, clock);
+        for (var i = 0; i < 200; i++)
+        {
+            sink.Publish(Pose(.5) with { Position = TimeSpan.FromMilliseconds(i * 10 * speed), IntervalMilliseconds = 10 });
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+        }
+        Assert.Equal(rate * 2, frames.Count);
+        Assert.InRange(frames[0].IntervalMilliseconds!.Value, 1000d / rate - .001, 1000d / rate + .001);
+        var intervals = frames.Skip(1).Select(frame => frame.IntervalMilliseconds!.Value).ToArray();
+        if (rate == 30)
+        {
+            Assert.All(intervals, elapsed => Assert.Contains(elapsed, new[] { 30d, 40d }));
+            Assert.InRange(intervals.Average(), 32.9, 33.6);
+        }
+        else
+            Assert.All(intervals, elapsed => Assert.Equal(1000d / rate, elapsed));
+    }
+
+    [Fact]
+    public void Rate_limiter_does_not_send_bursts_or_encode_long_idle_as_movement_duration()
+    {
+        var clock = new ManualOutputTime();
+        var frames = new List<OutputFrame>();
+        using var sink = new RateLimitedOutputSink(new ActionSink(frames.Add), 20, 100, clock);
+        var frame = Pose(.5) with { IntervalMilliseconds = 10 };
+        sink.Publish(frame);
+        clock.Advance(TimeSpan.FromMilliseconds(110));
+        sink.Publish(frame);
+        sink.Publish(frame);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        sink.Publish(frame);
+        Assert.Equal(new double?[] { 50d, 110d, 50d }, frames.Select(f => f.IntervalMilliseconds));
+    }
+
+    [Fact]
+    public void Integer_decimation_does_not_flip_between_adjacent_source_slots_at_an_early_phase()
+    {
+        var clock = new ManualOutputTime();
+        var frames = new List<OutputFrame>();
+        using var sink = new RateLimitedOutputSink(new ActionSink(frames.Add), 50, 100, clock);
+        var arrivals = new[] { 0d, 8.01, 18.01, 28.01, 37.99, 48.01, 58.01, 68.01,
+            77.99, 88.01, 98.01, 108.01, 117.99, 128.01, 138.01 };
+        var previous = 0d;
+        foreach (var at in arrivals)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(at - previous));
+            sink.Publish(Pose(.4) with { Position = TimeSpan.FromMilliseconds(at), IntervalMilliseconds = 10 });
+            previous = at;
+        }
+        Assert.Equal(8, sink.SentFrames);
+        Assert.Equal(7, sink.DroppedFrames);
+        Assert.All(frames, frame => Assert.InRange(frame.IntervalMilliseconds!.Value, 18, 20.1));
+    }
+
+    [Fact]
+    public void Integer_decimation_consumes_missed_slots_and_does_not_send_a_catch_up_frame()
+    {
+        var clock = new ManualOutputTime();
+        var frames = new List<OutputFrame>();
+        using var sink = new RateLimitedOutputSink(new ActionSink(frames.Add), 50, 100, clock);
+        sink.Publish(Pose(.4));
+        clock.Advance(TimeSpan.FromMilliseconds(39));
+        sink.Publish(Pose(.4));
+        clock.Advance(TimeSpan.FromMilliseconds(10));
+        sink.Publish(Pose(.4));
+        clock.Advance(TimeSpan.FromMilliseconds(10));
+        sink.Publish(Pose(.4));
+        Assert.Equal(3, frames.Count);
+        Assert.Equal(new double?[] { 20, 39, 20 }, frames.Select(f => f.IntervalMilliseconds));
+    }
+
+    [Fact]
+    public void Rate_limiter_sends_manual_pose_immediately_with_its_requested_interval()
+    {
+        var clock = new ManualOutputTime();
+        var frames = new List<OutputFrame>();
+        using var sink = new RateLimitedOutputSink(new ActionSink(frames.Add), 20, 100, clock);
+        var frame = Pose(.5) with { IntervalMilliseconds = 10 };
+        sink.Publish(frame);
+        sink.PublishPose(frame with { IntervalMilliseconds = 123 });
+        sink.Publish(frame);
+        Assert.Equal(new double?[] { 50, 123 }, frames.Select(x => x.IntervalMilliseconds));
+        Assert.True(frames[^1].StartsNewTimeline);
     }
 
     [Fact]
@@ -364,12 +635,17 @@ public sealed class InfrastructureTests
         Assert.Equal("second\n", Encoding.UTF8.GetString(secondBuffer, 0, secondRead));
     }
 
-    [Fact]
-    public async Task UdpTransport_round_trips_a_payload()
+    [Theory]
+    [InlineData("127.0.0.1", false)]
+    [InlineData("localhost", false)]
+    [InlineData("::1", true)]
+    public async Task UdpTransport_round_trips_a_payload(string host, bool ipv6)
     {
-        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        if (ipv6 && !Socket.OSSupportsIPv6)
+            return;
+        using var receiver = new UdpClient(new IPEndPoint(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, 0));
         var port = ((IPEndPoint)receiver.Client.LocalEndPoint!).Port;
-        await using var transport = new UdpOutputTransport("udp-loopback", "127.0.0.1", port);
+        await using var transport = new UdpOutputTransport("udp-loopback", host, port);
         await transport.ConnectAsync();
 
         await transport.SendAsync(Encoding.UTF8.GetBytes("R20750\n"));
@@ -1020,6 +1296,63 @@ public sealed class InfrastructureTests
         Assert.NotEmpty(result.Configuration.Warnings);
     }
 
+    [Theory]
+    [InlineData("ws://user:omission-canary@output.example.invalid/live")]
+    [InlineData("user:omission-canary@output.example.invalid:9000")]
+    [InlineData("https://media.example.invalid/?Api%4bey=omission-canary")]
+    [InlineData("https://media.example.invalid/#omission-canary")]
+    public void Migration_omits_credential_bearing_endpoint_shapes_from_outputs_and_media(string endpoint)
+    {
+        var result = new ConfigurationMigrationService().Read(JsonSerializer.Serialize(new
+        {
+            OutputTarget = new { Items = new[] { new { Type = "WebSocketOutputTarget", Endpoint = endpoint } } },
+            MediaSource = new { Selected = "Jellyfin", RemoteEndpoint = endpoint }
+        }));
+        Assert.True(result.Success);
+        var report = Assert.IsType<MigratedConfiguration>(result.Configuration);
+        Assert.Null(Assert.Single(report.Outputs).Endpoint);
+        Assert.Null(Assert.Single(report.MediaSources).Endpoint);
+        Assert.All(report.Warnings, warning => Assert.Contains("endpoint", warning));
+        Assert.Equal(2, report.Warnings.Count);
+        Assert.DoesNotContain("omission-canary", JsonSerializer.Serialize(report));
+    }
+
+    [Theory]
+    [InlineData("ws://output.example.invalid/live")]
+    [InlineData("[::1]:8081")]
+    [InlineData("/dev/serial/by-id/device")]
+    [InlineData("/var/fixture/path@name.funscript")]
+    public void Migration_preserves_plain_endpoints_and_paths(string endpoint)
+    {
+        var result = new ConfigurationMigrationService().Read(JsonSerializer.Serialize(new
+        {
+            OutputTarget = new { Items = new[] { new { Type = "SerialOutputTarget", Endpoint = endpoint } } }
+        }));
+        Assert.True(result.Success);
+        var report = Assert.IsType<MigratedConfiguration>(result.Configuration);
+        Assert.Equal(endpoint, Assert.Single(report.Outputs).Endpoint);
+        Assert.Empty(report.Warnings);
+    }
+
+    [Theory]
+    [InlineData("3", 3)]
+    [InlineData("4", 4)]
+    [InlineData("0", null)]
+    [InlineData("9", null)]
+    [InlineData("\"bad\"", null)]
+    public void Migration_records_only_valid_selected_device_precision(string precision, int? expected)
+    {
+        var result = new ConfigurationMigrationService().Read($$"""
+            { "Device": { "SelectedDevice": "chosen", "Devices": [
+              { "Name": "other", "OutputPrecision": 5 },
+              { "Name": "chosen", "OutputPrecision": {{precision}} }
+            ] } }
+            """);
+        Assert.True(result.Success);
+        Assert.Equal(expected, result.Configuration!.SelectedDeviceOutputPrecision);
+        Assert.Equal(!expected.HasValue, result.Configuration.Warnings.Any(warning => warning.Contains("precision")));
+    }
+
     [Fact]
     public void ConfigurationMigrationRejectsMalformedJsonWithoutThrowing()
     {
@@ -1133,6 +1466,34 @@ public sealed class InfrastructureTests
             Payloads.Add(Encoding.UTF8.GetString(payload.Span));
             return ValueTask.CompletedTask;
         }
+    }
+
+    private sealed class ManualOutputTime : TimeProvider
+    {
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
+        public void Advance(TimeSpan delta) => Interlocked.Add(ref _timestamp, delta.Ticks);
+    }
+
+    private sealed class GatedFrameTransport : IOutputTransport
+    {
+        private readonly System.Threading.Channels.Channel<string> _writes =
+            System.Threading.Channels.Channel.CreateUnbounded<string>();
+        public TaskCompletionSource FirstStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string Id => "gated-test";
+        public bool IsConnected => true;
+        public Task ConnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task DisconnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public async ValueTask SendAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken = default)
+        {
+            if (FirstStarted.TrySetResult())
+                await Release.Task.WaitAsync(cancellationToken);
+            await _writes.Writer.WriteAsync(Encoding.UTF8.GetString(payload.Span), cancellationToken);
+        }
+        public Task<string> ReadFrameAsync() => _writes.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
     }
 
     private sealed class BlockingConnectTransport(string id, OutputTransportOptions options)

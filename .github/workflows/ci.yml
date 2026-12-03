@@ -198,6 +198,20 @@ jobs:
       run: dotnet build MultiFunPlayer.sln --no-restore --configuration Release -p:EnableWindowsTargeting=true
     - name: Run portable short soak smoke
       run: python tools/run-portable-soak.py --duration-seconds 10 --poll-seconds 0.5 --max-revision-interval-ms 100 --max-coalesced-frames 10 --output artifacts/soak/portable-soak.json
+    - name: Run routed TCP output smoke
+      run: python tools/run-portable-soak.py --duration-seconds 10 --warmup-seconds 2 --protocol tcp --update-rate-hz 100 --routed --max-coalesced-frames 0 --output artifacts/soak/portable-tcp-smoke.json
+    - name: Verify platform flag does not change TCode output
+      run: python tools/check-playback-platform-profiles.py --server Source/MultiFunPlayer.Server/bin/Release/net10.0/MultiFunPlayer.Server.dll > artifacts/soak/platform-flag-comparison.json
+    - name: Validate deterministic playback replay
+      run: |
+        dotnet restore tools/PlaybackReplay/PlaybackReplay.csproj --locked-mode
+        dotnet build tools/PlaybackReplay/PlaybackReplay.csproj --no-restore --configuration Release
+        for fixture in basic-l0 explicit-seek-l0; do
+          input="tools/PlaybackReplay/fixtures/$fixture"
+          output="artifacts/soak/replay-$fixture"
+          dotnet tools/PlaybackReplay/bin/Release/net10.0/PlaybackReplay.dll "$input/request.json" "$output"
+          python tools/compare-playback-frames.py --reference "$input/expected.csv" --candidate "$output/frames.csv" --time-tolerance-us 0 --media-tolerance-ms 0
+        done
     - name: Upload portable soak evidence
       if: ${{ always() }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -217,6 +231,10 @@ jobs:
     - name: Install Web dependencies
       run: npm ci --no-audit --no-fund
       working-directory: ./Source/MultiFunPlayer.Web
+    - name: Validate locked Linux x64 packaging
+      run: |
+        ./build.sh package server linux-x64 --output-dir artifacts/package/linux-x64
+        (cd artifacts/package/linux-x64 && sha256sum --check multifunplayer-server-linux-x64.tar.gz.sha256)
     - name: Install Playwright browser
       run: npx playwright install --with-deps chromium
       working-directory: ./Source/MultiFunPlayer.Web
@@ -302,6 +320,14 @@ jobs:
       run: |
         ./deploy/validate-fpk.sh artifacts/fnos/x86/multifunplayer.fpk x86
         ./deploy/validate-fpk.sh artifacts/fnos/arm/multifunplayer.fpk arm
+    - name: Test immutable FPK image binding
+      run: |
+        test_dir=$(mktemp -d)
+        test_image="registry.invalid/multifunplayer@sha256:$(printf '%064d' 1)"
+        wrong_image="registry.invalid/multifunplayer@sha256:$(printf '%064d' 2)"
+        FNPACK="$PWD/fnpack" ./deploy/fnos/build-fpk.sh --platform x86 --image "$test_image" --output-dir "$test_dir"
+        ./deploy/validate-fpk.sh "$test_dir/multifunplayer.fpk" x86 "$test_image"
+        if ./deploy/validate-fpk.sh "$test_dir/multifunplayer.fpk" x86 "$wrong_image"; then exit 1; fi
     - name: Generate FPK SBOM and license inventories
       run: |
         python tools/generate-fpk-sbom.py \

@@ -27,6 +27,79 @@ test.describe('control room demo journey', () => {
     await expect(page.getByText('Output target created')).toBeVisible();
   });
 
+  test('preserves explicitly selected TCode position digits while editing a target', async ({ page }) => {
+    await page.goto('/?demo=1#outputs');
+    const form = page.locator('[data-resource-form="output"]');
+    await form.getByLabel('Name', { exact: true }).fill('Three-digit target');
+    await form.getByLabel('Endpoint', { exact: true }).fill('127.0.0.1:8123');
+    const precisionDetails = form.locator('details[data-output-field="tcode"]');
+    const revealPrecision = async () => {
+      if ((await precisionDetails.getAttribute('open')) === null) await precisionDetails.locator('summary').click();
+    };
+    await revealPrecision();
+    const precision = form.getByLabel('Position digits', { exact: true });
+    await precision.fill('3');
+    await form.getByRole('button', { name: 'Create target' }).click();
+    const row = page.getByRole('row').filter({ hasText: 'Three-digit target' });
+    await row.getByRole('button', { name: 'Edit' }).click();
+    await revealPrecision();
+    await expect(precision).toHaveValue('3');
+    await precision.clear();
+    await form.getByRole('button', { name: 'Save target' }).click();
+    await row.getByRole('button', { name: 'Edit' }).click();
+    await revealPrecision();
+    await expect(precision).toHaveValue('');
+  });
+
+  test('offers keyframe polling only for TCP and preserves it on edit', async ({ page }) => {
+    await page.goto('/?demo=1#outputs');
+    const form = page.locator('[data-resource-form="output"]');
+    const details = form.locator('details[data-output-field="tcode"]');
+    const openDetails = async () => {
+      if ((await details.getAttribute('open')) === null) await details.locator('summary').click();
+    };
+    await openDetails();
+    const protocol = form.getByLabel('Protocol', { exact: true });
+    const mode = form.locator('#output-update-type');
+    const dirtyOnly = form.getByLabel('Send only changed axis positions');
+    await protocol.selectOption('udp');
+    await expect(mode).toBeHidden();
+    await protocol.selectOption('tcp');
+    await dirtyOnly.check();
+    await mode.selectOption('PolledUpdate');
+    await expect(dirtyOnly).toBeDisabled();
+    await expect(form.locator('#output-rate')).toBeDisabled();
+    await expect(form.getByText(/Assign this output to a runtime route/)).toBeVisible();
+    await form.getByLabel('Name', { exact: true }).fill('Polled test target');
+    await form.getByLabel('Endpoint', { exact: true }).fill('127.0.0.1:8123');
+    await form.getByRole('button', { name: 'Create target' }).click();
+    const row = page.getByRole('row').filter({ hasText: 'Polled test target' });
+    await expect(row.getByText('Polled', { exact: true })).toBeVisible();
+    await row.getByRole('button', { name: 'Edit' }).click();
+    await openDetails();
+    await expect(mode).toHaveValue('PolledUpdate');
+    await mode.selectOption('');
+    await expect(dirtyOnly).not.toBeChecked(); // Disabled fixed-only options were not persisted.
+    await expect(dirtyOnly).toBeEnabled();
+    await form.getByRole('button', { name: 'Save target' }).click();
+    await expect(row.getByText('100 Hz', { exact: true })).toBeVisible();
+  });
+
+  test('round-trips axis script links and priority in the device form', async ({ page }) => {
+    await page.goto('/?demo=1#settings');
+    const link = page.getByLabel('R2 script link', { exact: true });
+    const priority = page.getByLabel('R2 prioritize script link', { exact: true });
+    await link.selectOption('L0');
+    await priority.check();
+    await page.getByRole('button', { name: 'Save axis configuration' }).click();
+    await expect(page.getByText('Axis configuration saved')).toBeVisible();
+    await expect(link).toHaveValue('L0');
+    await expect(priority).toBeChecked();
+    await page.getByRole('button', { name: 'Reset all defaults' }).click();
+    await expect(link).toHaveValue('');
+    await expect(priority).not.toBeChecked();
+  });
+
   test('keeps mobile navigation and axis forms within the viewport', async ({ page }) => {
     await page.goto('/?demo=1#settings');
 
@@ -66,7 +139,21 @@ test.describe('control room demo journey', () => {
     const model = page.locator('[data-axis-model-host]');
     await expect(model).toHaveAttribute('data-model-state', 'ready', { timeout: 20_000 });
     await expect(model.locator('canvas')).toHaveCount(1);
-    const modelScreenshot = await model.screenshot({ path: test.info().outputPath('sr6-model.png') });
+    // Capture the visible model area. The desktop grid can make its WebGL
+    // element taller than the viewport; out-of-viewport element captures can
+    // return a black bitmap even while the viewport is correctly composited.
+    await model.scrollIntoViewIfNeeded();
+    const bounds = (await model.boundingBox())!;
+    const viewport = page.viewportSize()!;
+    const x = Math.max(0, Math.ceil(bounds.x));
+    const y = Math.max(0, Math.ceil(bounds.y));
+    const width = Math.min(viewport.width, Math.floor(bounds.x + bounds.width)) - x;
+    const height = Math.min(viewport.height, Math.floor(bounds.y + bounds.height)) - y;
+    expect(width).toBeGreaterThan(0);
+    expect(height).toBeGreaterThan(0);
+    const modelScreenshot = await page.screenshot({
+      clip: { x, y, width, height }, path: test.info().outputPath('sr6-model.png'), timeout: 8_000,
+    });
     expect(modelScreenshot.byteLength).toBeGreaterThan(10_000);
     await expect(page.locator('[data-axis-preview-select]')).toHaveCount(6);
     await expect(page.locator('.axis-cuboid, .axis-orientation-sphere')).toHaveCount(0);
@@ -537,6 +624,8 @@ test.describe('control room demo journey', () => {
     await expect(page.locator('[data-router-wires] .router-wire:not(.router-wire-preview)')).toHaveCount(1);
     const remotePlayback = page.locator('[data-runtime-playback="remote-media"]');
     await expect(remotePlayback).toBeVisible();
+    await expect(remotePlayback.locator('[data-runtime-navigation]')).toHaveCount(0); // Older server lacks runtime.navigate.
+    await expect(remotePlayback.locator('[data-route-segment]')).toHaveCount(0); // Older server lacks bounded-loop capabilities.
     await expect(remotePlayback.getByRole('combobox', { name: 'Script for Remote Jellyfin', exact: true })).toHaveValue('remote-script.funscript');
     await expect(page.getByText('Global engine', { exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Load latest script' })).toHaveCount(0);

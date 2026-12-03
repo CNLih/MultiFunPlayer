@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "caseId": "synthetic-short-seek-l0",
+  "routeId": "internal",
+  "script": "step.funscript",
+  "timeline": "timeline.jsonl",
+  "compareAxes": ["L0"],
+  "axes": [{"axis": "L0", "minimum": 0, "maximum": 1, "interpolation": "Linear"}],
+  "sync": {"durationSeconds": 4}
+}

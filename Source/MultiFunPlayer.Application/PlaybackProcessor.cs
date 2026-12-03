@@ -8,6 +8,7 @@ namespace MultiFunPlayer.Application;
 /// after this policy, so an existing calibration is not reused as a script scale.
 /// </summary>
 public readonly record struct MotionCurvePoint(double X, double Y);
+public readonly record struct SmartLimitPoint(double X, double Y);
 
 public sealed record PlaybackAxisOptions(
     bool AutoHomeEnabled = false,
@@ -47,7 +48,8 @@ public sealed record PlaybackAxisOptions(
     InterpolationType MotionCurveInterpolation = InterpolationType.Linear,
     IReadOnlyList<MotionCurvePoint>? MotionCurvePoints = null,
     KeyframeCollection? MotionLoopKeyframes = null,
-    InterpolationType MotionLoopInterpolation = InterpolationType.Pchip)
+    InterpolationType MotionLoopInterpolation = InterpolationType.Pchip,
+    IReadOnlyList<SmartLimitPoint>? SmartLimitPoints = null)
 {
     public const double DefaultSyncDurationSeconds = 4;
 
@@ -100,6 +102,22 @@ public sealed record PlaybackAxisOptions(
                 "Speed limit must be greater than 0 and no more than 1000 units per second.");
         if (SmartLimitMode is not ("Value" or "Speed"))
             throw new ArgumentOutOfRangeException(nameof(SmartLimitMode), "Smart limit mode must be Value or Speed.");
+        if (!double.IsFinite(SmartLimitTarget) || SmartLimitTarget is < 0 or > 1)
+            throw new ArgumentOutOfRangeException(nameof(SmartLimitTarget), "Smart limit target must be between 0 and 1.");
+        if (SmartLimitPoints is { } points)
+        {
+            if (points.Count > 64)
+                throw new ArgumentOutOfRangeException(nameof(SmartLimitPoints), "A smart limit curve can have at most 64 points.");
+            var previous = 0d;
+            foreach (var point in points)
+            {
+                if (!double.IsFinite(point.X) || !double.IsFinite(point.Y) || point.X < previous
+                    || point.X > 100 || point.Y is < 0 or > 100)
+                    throw new ArgumentOutOfRangeException(nameof(SmartLimitPoints),
+                        "Smart limit points must be ordered by X and both coordinates must be in 0..100.");
+                previous = point.X;
+            }
+        }
         if (LinkAxis is not null && LinkAxis.Equals(axis, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentOutOfRangeException(nameof(LinkAxis), "An axis cannot link to itself.");
         if (MotionOctaves is < 1 or > 8)
@@ -143,7 +161,8 @@ public sealed record PlaybackSyncOptions(
     bool SyncOnScriptEnd = true,
     bool SyncOnPlayPause = true,
     bool SyncOnSeek = true,
-    bool SyncOnAutoHomeStartEnd = true)
+    bool SyncOnAutoHomeStartEnd = true,
+    bool SyncOnScriptResourceChanged = true)
 {
     public PlaybackSyncOptions Normalize()
     {
@@ -162,7 +181,11 @@ public sealed record PlaybackSample(
     bool SyncActive,
     bool AutoHomeActive,
     bool SpeedLimited,
-    bool SmartLimited);
+    bool SmartLimited)
+{
+    /// <summary>Clamped interpolation result before script scale, inversion and subsequent axis policies.</summary>
+    public double? RawScriptValue { get; init; }
+}
 
 /// <summary>
 /// Portable copy of the desktop axis loop in <c>ScriptViewModel.UpdateThread</c>.
@@ -179,13 +202,16 @@ public sealed class PlaybackSession
     private readonly Dictionary<string, AxisRuntime> _axes = new(StringComparer.OrdinalIgnoreCase);
 
     public PlaybackSyncOptions Sync { get; set; } = new();
+    public bool NeedsTicks { get; private set; }
 
     public IReadOnlyDictionary<string, PlaybackSample> Step(
         double mediaPositionSeconds,
         double deltaSeconds,
         bool isPlaying,
         IReadOnlyDictionary<string, KeyframeCollection> tracks,
-        IReadOnlyDictionary<string, AxisConfiguration> configurations)
+        IReadOnlyDictionary<string, AxisConfiguration> configurations,
+        IReadOnlyList<string>? detachedAxes = null, bool discardDetachedHistory = false,
+        List<PolledAxisEvent>? polledEvents = null)
     {
         var delta = double.IsFinite(deltaSeconds) ? Math.Clamp(deltaSeconds, 0, 0.25) : 0;
         var order = configurations.Keys
@@ -195,20 +221,40 @@ public sealed class PlaybackSession
             .ToArray();
         var resolved = new Dictionary<string, KeyframeCollection?>(StringComparer.OrdinalIgnoreCase);
         foreach (var axis in order)
-            resolved[axis] = ResolveTrack(axis, tracks, configurations, []);
+            resolved[axis] = ResolveTrack(axis, tracks, configurations, [], detachedAxes);
 
         foreach (var axis in order)
         {
             var runtime = RuntimeFor(axis);
+            var track = resolved[axis];
+            var detached = detachedAxes?.Contains(axis, StringComparer.OrdinalIgnoreCase) == true;
+            if (discardDetachedHistory && (detached || runtime.ExplicitlyDetached))
+                _axes[axis] = runtime = new AxisRuntime();
+            if (!ReferenceEquals(runtime.Track, track) || runtime.ExplicitlyDetached != detached)
+            {
+                var wasDetached = runtime.ExplicitlyDetached;
+                // Explicit unload within the same resource preserves the committed
+                // value for auto-home. Implicit track loss must never carry stale axes.
+                if (track is null && !detached)
+                    _axes[axis] = runtime = new AxisRuntime();
+                if (wasDetached != detached && !discardDetachedHistory && Sync.SyncOnScriptResourceChanged)
+                    runtime.SyncTime = Sync.DurationSeconds;
+                runtime.ExplicitlyDetached = detached;
+                runtime.Track = track;
+                runtime.Index = Invalid;
+            }
             runtime.Name = axis;
             var configuration = configurations.GetValueOrDefault(axis);
             var playback = configuration?.Playback ?? new PlaybackAxisOptions();
             runtime.Begin();
-            UpdateScript(runtime, resolved[axis], mediaPositionSeconds, configuration, playback);
+            runtime.SmartLimitInputSnapshot = runtime.LastValue;
+            if (polledEvents is not null) runtime.IndexBeforePolledStep = runtime.Index;
+            UpdateScript(runtime, track, mediaPositionSeconds, configuration, playback);
             UpdateMotion(runtime, delta, isPlaying, playback);
         }
 
         var samples = new Dictionary<string, PlaybackSample>(StringComparer.OrdinalIgnoreCase);
+        NeedsTicks = false;
         foreach (var axis in order)
         {
             var runtime = _axes[axis];
@@ -216,10 +262,41 @@ public sealed class PlaybackSession
             var playback = configuration?.Playback ?? new PlaybackAxisOptions();
             var defaultValue = DeviceAxis.Parse(axis)?.DefaultValue ?? 0.5;
             CalculateFinal(runtime, delta, isPlaying, playback, defaultValue);
+            var pendingHome = playback.AutoHomeEnabled && double.IsFinite(runtime.Value)
+                && (!isPlaying || playback.AutoHomeInsideScript || runtime.Index < 0 || runtime.Index == AfterScript)
+                && runtime.AutoHomeTime <= playback.AutoHomeDelay + playback.AutoHomeDuration
+                && Math.Abs(runtime.Value - (playback.AutoHomeTarget ?? defaultValue)) >= 0.00001;
+            NeedsTicks |= pendingHome || runtime.SyncTime > 0 || runtime.SpeedLimited || runtime.MotionAdvancing;
             samples[axis] = runtime.Sample();
-            runtime.Commit(delta);
+            if (polledEvents is not null) AppendPolledEvent(runtime, playback, defaultValue, polledEvents);
         }
+        // Desktop finishes all axis calculations before publishing their new
+        // state. Linked motion must see the peer's previous completed speed,
+        // regardless of the two axis names' evaluation order.
+        foreach (var axis in order)
+            _axes[axis].Commit(delta);
         return samples;
+    }
+
+    private static void AppendPolledEvent(AxisRuntime runtime, PlaybackAxisOptions playback,
+        double defaultValue, List<PolledAxisEvent> events)
+    {
+        if (!runtime.LastAutoHome && runtime.AutoHomeActive)
+        {
+            events.Add(new(runtime.Name, PolledAxisEventKind.AutoHome,
+                playback.AutoHomeTarget ?? defaultValue, playback.AutoHomeDuration));
+        }
+        else if (runtime.IndexBeforePolledStep != runtime.Index)
+        {
+            var track = runtime.Track;
+            var index = runtime.Index;
+            var from = track is not null && ValidIndex(track, index) ? track[index] : null;
+            // BeforeScript (-1) still has a target. AfterScript (int.MaxValue)
+            // does not; avoid accidental wrap to an otherwise unrelated index.
+            var to = track is not null && index < int.MaxValue && ValidIndex(track, index + 1) ? track[index + 1] : null;
+            events.Add(PolledAxisEvent.Script(runtime.Name, from, to,
+                playback.SpeedLimitEnabled ? playback.SpeedLimitUnitsPerSecond : null));
+        }
     }
 
     public void NotifySeek()
@@ -234,7 +311,11 @@ public sealed class PlaybackSession
             ResetSync();
     }
 
-    public void NotifyScriptChanged() => ResetSync();
+    public void NotifyScriptChanged()
+    {
+        if (Sync.SyncOnScriptResourceChanged)
+            ResetSync();
+    }
 
     private void ResetSync()
     {
@@ -245,15 +326,15 @@ public sealed class PlaybackSession
     private KeyframeCollection? ResolveTrack(string axis,
         IReadOnlyDictionary<string, KeyframeCollection> tracks,
         IReadOnlyDictionary<string, AxisConfiguration> configurations,
-        HashSet<string> stack)
+        HashSet<string> stack, IReadOnlyList<string>? detachedAxes)
     {
-        if (!stack.Add(axis))
+        if (detachedAxes?.Contains(axis, StringComparer.OrdinalIgnoreCase) == true || !stack.Add(axis))
             return null;
         tracks.TryGetValue(axis, out var own);
         var link = configurations.GetValueOrDefault(axis)?.Playback.LinkAxis;
         if (!string.IsNullOrWhiteSpace(link)
             && ((configurations[axis].Playback.LinkHasPriority) || own is null || own.Count == 0))
-            return ResolveTrack(link, tracks, configurations, stack);
+            return ResolveTrack(link, tracks, configurations, stack, detachedAxes);
         return own;
     }
 
@@ -304,6 +385,7 @@ public sealed class PlaybackSession
         runtime.GapDuration = runtime.InsideGap ? keyframes.GapDuration(runtime.Index) : 0;
         var scriptValue = MathUtils.Clamp01(keyframes.Interpolate(runtime.Index, axisPosition,
             configuration?.Interpolation ?? InterpolationType.Pchip));
+        runtime.RawScriptValue = scriptValue;
         var origin = DeviceAxis.Parse(runtime.Name)?.DefaultValue ?? 0.5;
         runtime.ScriptValue = MathUtils.Clamp01(origin + (scriptValue - origin) * playback.ScriptScale);
         if (playback.ScriptInvert)
@@ -363,7 +445,10 @@ public sealed class PlaybackSession
                 _ => double.NaN
             };
             if (double.IsFinite(sample))
+            {
                 runtime.ProviderValue = sample;
+                runtime.MotionAdvancing = true;
+            }
             else if (provider.Contains("curve", StringComparison.OrdinalIgnoreCase) && !runtime.MotionPlaying)
                 runtime.ProviderValue = double.NaN;
         }
@@ -627,11 +712,11 @@ public sealed class PlaybackSession
     {
         if (string.IsNullOrWhiteSpace(playback.SmartLimitInputAxis) || !double.IsFinite(runtime.Value))
             return;
-        if (!_axes.TryGetValue(playback.SmartLimitInputAxis, out var input) || !double.IsFinite(input.Value))
+        if (!_axes.TryGetValue(playback.SmartLimitInputAxis, out var input)
+            || !double.IsFinite(input.SmartLimitInputSnapshot) || playback.SmartLimitPoints is { Count: 0 })
             return;
-        var x = input.Value * 100;
-        var factor = MathUtils.Clamp01(MathUtils.UnLerp(25, 90, x));
-        factor = 1 - factor;
+        var x = input.SmartLimitInputSnapshot * 100;
+        var factor = SmartLimitFactor(playback.SmartLimitPoints, x);
         runtime.SmartLimited = factor < 1;
         runtime.Value = playback.SmartLimitMode switch
         {
@@ -640,6 +725,24 @@ public sealed class PlaybackSession
                 => MathUtils.Clamp01(MathUtils.Lerp(runtime.LastValue, runtime.Value, Math.Pow(factor, 4))),
             _ => runtime.Value
         };
+    }
+
+    private static readonly IReadOnlyList<SmartLimitPoint> DefaultSmartLimitPoints =
+        Array.AsReadOnly<SmartLimitPoint>([new(25, 100), new(90, 0)]);
+
+    private static double SmartLimitFactor(IReadOnlyList<SmartLimitPoint>? configured, double x)
+    {
+        var points = configured ?? DefaultSmartLimitPoints;
+        if (x < points[0].X)
+            return points[0].Y / 100;
+        for (var i = 0; i + 1 < points.Count; i++)
+        {
+            var from = points[i];
+            var to = points[i + 1];
+            if (x >= from.X && x < to.X)
+                return Interpolation.Linear(from.X, from.Y, to.X, to.Y, x) / 100;
+        }
+        return points[^1].Y / 100;
     }
 
     private static void UpdateSpeed(AxisRuntime runtime, double delta, PlaybackAxisOptions playback)
@@ -658,10 +761,14 @@ public sealed class PlaybackSession
     private sealed class AxisRuntime
     {
         public string Name { get; set; } = "";
+        public KeyframeCollection? Track { get; set; }
+        public bool ExplicitlyDetached { get; set; }
         public int Index { get; set; } = Invalid;
+        public int IndexBeforePolledStep { get; set; }
         public double Value { get; set; } = double.NaN;
         public double LastValue { get; set; } = double.NaN;
         public double ScriptValue { get; set; } = double.NaN;
+        public double? RawScriptValue { get; set; }
         public double LastScriptValue { get; set; } = double.NaN;
         public double MotionValue { get; set; } = double.NaN;
         public double LastMotionValue { get; set; } = double.NaN;
@@ -669,6 +776,7 @@ public sealed class PlaybackSession
         public string MotionKind { get; set; } = "";
         public int MotionIndex { get; set; } = -1;
         public bool MotionPlaying { get; set; } = true;
+        public bool MotionAdvancing { get; set; }
         public KeyframeCollection? CurveKeyframes { get; set; }
         public string? CurveStamp { get; set; }
         public double GapDuration { get; set; }
@@ -686,12 +794,16 @@ public sealed class PlaybackSession
         public bool InsideGap { get; set; }
         public bool SpeedLimited { get; set; }
         public bool SmartLimited { get; set; }
+        // Captured for all axes before any current-frame output is committed.
+        public double SmartLimitInputSnapshot { get; set; } = double.NaN;
         public double Speed { get; set; } = double.NaN;
 
         public void Begin()
         {
             ScriptValue = double.NaN;
+            RawScriptValue = null;
             MotionValue = double.NaN;
+            MotionAdvancing = false;
             SpeedLimited = false;
             SmartLimited = false;
             InsideGap = false;
@@ -704,7 +816,7 @@ public sealed class PlaybackSession
                 SyncTime > 0,
                 AutoHomeActive,
                 SpeedLimited,
-                SmartLimited);
+                SmartLimited) { RawScriptValue = RawScriptValue };
 
         public void Commit(double delta)
         {

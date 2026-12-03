@@ -8,7 +8,10 @@ public sealed record ConfigurationMigrationStatus(
     string? SourceFile,
     string TargetFile,
     int WarningCount,
-    string? Error);
+    string? Error,
+    string OutputImportState = "disabled",
+    int ImportedOutputCount = 0,
+    IReadOnlyList<string>? OutputImportWarnings = null);
 
 /// <summary>
 /// Performs an explicit, one-time import of the legacy desktop JSON. The
@@ -17,6 +20,7 @@ public sealed record ConfigurationMigrationStatus(
 public sealed class ConfigurationMigrationHostedService : IHostedService
 {
     public const string LegacyPathEnvironmentVariable = "MFP_LEGACY_CONFIG_PATH";
+    public const string ImportOutputsEnvironmentVariable = "MFP_LEGACY_IMPORT_OUTPUTS";
     public const string TargetFile = "migrated-configuration.json";
     private const long MaximumSourceBytes = 4 * 1024 * 1024;
 
@@ -69,9 +73,13 @@ public sealed class ConfigurationMigrationHostedService : IHostedService
 
             var store = new RootedFileStore(_storage.ConfigRoot);
             var targetPath = store.Resolve(TargetFile);
-            if (File.Exists(targetPath))
+            var importOutputs = Environment.GetEnvironmentVariable(ImportOutputsEnvironmentVariable) == "1";
+            var summaryExists = File.Exists(targetPath);
+            var outputsExist = importOutputs && Path.Exists(store.Resolve(OutputTargetRegistry.StoreFile));
+            if (summaryExists && (!importOutputs || outputsExist))
             {
-                Status = new("already-present", sourceFile, TargetFile, 0, null);
+                Status = new("already-present", sourceFile, TargetFile, 0, null,
+                    outputsExist ? "existing-config-preserved" : "disabled");
                 return;
             }
 
@@ -83,10 +91,33 @@ public sealed class ConfigurationMigrationHostedService : IHostedService
                 return;
             }
 
-            await store.WriteJsonAsync(TargetFile, result.Configuration, cancellationToken)
-                .ConfigureAwait(false);
-            Status = new("migrated", sourceFile, TargetFile,
-                result.Configuration.Warnings.Count, null);
+            var outputState = outputsExist ? "existing-config-preserved" : "disabled";
+            var outputCount = 0;
+            string[]? outputWarnings = null;
+            if (importOutputs && !outputsExist)
+            {
+                var (targets, warnings) = DesktopOutputImport.Read(json);
+                outputWarnings = warnings;
+                outputState = "no-supported-targets";
+                if (targets.Count > 0)
+                {
+                    try
+                    {
+                        await store.CreateJsonAsync(OutputTargetRegistry.StoreFile, targets, cancellationToken)
+                            .ConfigureAwait(false);
+                        outputState = "imported-review-before-connecting";
+                        outputCount = targets.Count;
+                    }
+                    catch (IOException) when (Path.Exists(store.Resolve(OutputTargetRegistry.StoreFile)))
+                    {
+                        outputState = "existing-config-preserved";
+                    }
+                }
+            }
+            if (!summaryExists)
+                await store.WriteJsonAsync(TargetFile, result.Configuration, cancellationToken).ConfigureAwait(false);
+            Status = new(summaryExists ? "already-present" : "migrated", sourceFile, TargetFile,
+                result.Configuration.Warnings.Count, null, outputState, outputCount, outputWarnings);
             _logger.LogInformation("Imported legacy desktop configuration into {TargetFile} with {WarningCount} warnings.",
                 TargetFile, result.Configuration.Warnings.Count);
         }

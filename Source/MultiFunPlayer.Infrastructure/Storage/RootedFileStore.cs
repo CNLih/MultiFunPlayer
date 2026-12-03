@@ -45,7 +45,13 @@ public sealed class RootedFileStore
         return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task WriteJsonAsync<T>(string relativePath, T value, CancellationToken cancellationToken = default)
+    public Task WriteJsonAsync<T>(string relativePath, T value, CancellationToken cancellationToken = default)
+        => WriteJsonAsync(relativePath, value, overwrite: true, cancellationToken);
+
+    public Task CreateJsonAsync<T>(string relativePath, T value, CancellationToken cancellationToken = default)
+        => WriteJsonAsync(relativePath, value, overwrite: false, cancellationToken);
+
+    private async Task WriteJsonAsync<T>(string relativePath, T value, bool overwrite, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(value);
         var path = Resolve(relativePath, mustExist: false);
@@ -62,7 +68,7 @@ public sealed class RootedFileStore
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            File.Move(temporary, path, overwrite: true);
+            File.Move(temporary, path, overwrite);
         }
         finally
         {

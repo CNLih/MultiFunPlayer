@@ -7,4 +7,8 @@ public sealed record EngineSnapshot(
     TimeSpan Position,
     TimeSpan Duration,
     IReadOnlyDictionary<string, double> Values,
-    long Revision);
+    long Revision)
+{
+    /// <summary>Changes only when the engine executes an explicit seek command.</summary>
+    public long SeekRevision { get; init; }
+}

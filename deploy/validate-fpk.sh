@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+source "$script_dir/image-digest.sh"
+
 usage() {
     cat <<'EOF'
-Usage: deploy/validate-fpk.sh PACKAGE [EXPECTED_PLATFORM]
+Usage: deploy/validate-fpk.sh PACKAGE [EXPECTED_PLATFORM] [EXPECTED_IMAGE_DIGEST]
 
 Validate the repository-owned structure of an fnOS FPK produced by fnpack.
 This does not install the package or replace target-device validation.
 EOF
 }
 
-if (($# < 1 || $# > 2)); then
+if (($# < 1 || $# > 3)); then
     usage >&2
     exit 2
 fi
 
 package=$1
 expected_platform=${2:-}
+expected_image=${3:-}
+if (($# == 3)) && ! is_image_digest_reference "$expected_image"; then
+    printf '%s\n' 'Invalid expected Compose image digest' >&2
+    exit 2
+fi
 test -f "$package" || { printf 'missing FPK: %s\n' "$package" >&2; exit 1; }
 
 archive_list=$(tar -tzf "$package")
@@ -28,6 +36,9 @@ for entry in ICON.PNG ICON_256.PNG app.tgz manifest cmd/main cmd/install_init \
     cmd/install_callback cmd/upgrade_init cmd/upgrade_callback \
     cmd/uninstall_init cmd/uninstall_callback cmd/config_init cmd/config_callback \
     cmd/sync_script_access config/privilege config/resource wizard wizard/install; do
+    if [[ "$entry" == wizard ]] && contains wizard/; then
+        continue
+    fi
     contains "$entry" || { printf 'FPK missing entry: %s\n' "$entry" >&2; exit 1; }
 done
 
@@ -67,6 +78,21 @@ for entry in docker/docker-compose.yaml ui/config ui/images/icon_64.png ui/image
 done
 
 app_compose=$(tar -xOzf "$app_archive" docker/docker-compose.yaml)
+mapfile -t compose_images < <(printf '%s\n' "$app_compose" | sed -nE 's/^[[:space:]]*image:[[:space:]]+([^[:space:]]+)[[:space:]]*$/\1/p')
+image_line_count=$(printf '%s\n' "$app_compose" | grep -Ec '^[[:space:]]*image:' || :)
+if ((${#compose_images[@]} != 1 || image_line_count != 1)); then
+    printf '%s\n' 'FPK must contain exactly one unambiguous Compose image entry' >&2
+    exit 1
+fi
+actual_image=${compose_images[0]}
+if [[ -n "$expected_image" && "$actual_image" != "$expected_image" ]]; then
+    printf 'FPK image mismatch: expected %s, got %s\n' "$expected_image" "$actual_image" >&2
+    exit 1
+fi
+if [[ "$actual_image" != '${MFP_IMAGE:-multifunplayer:local}' ]] && ! is_image_digest_reference "$actual_image"; then
+    printf '%s\n' 'FPK Compose image must be a literal digest or the development override' >&2
+    exit 1
+fi
 for required in \
     'read_only: true' \
     '/tmp:rw,noexec,nosuid,size=32m' \

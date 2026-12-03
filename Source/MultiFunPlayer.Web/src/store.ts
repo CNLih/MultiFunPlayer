@@ -1,4 +1,4 @@
-import type { ApiAdapterCapabilities, ApiCapabilities, ApiConfigurationMigrationStatus, ApiDeviceAxis, ApiDeviceAxisRequest, ApiLogsResponse, ApiMediaSource, ApiOutputTarget, ApiRuntimeSourceRoute, ApiScriptDescriptor, ApiSerialDevice, ApiSettings, MfpApiClient } from './api';
+import type { ApiAdapterCapabilities, ApiCapabilities, ApiConfigurationMigrationStatus, ApiDeviceAxis, ApiDeviceAxisRequest, ApiLogsResponse, ApiMediaSource, ApiOutputTarget, ApiRuntimeSourceRoute, ApiScriptDescriptor, ApiSerialDevice, ApiSettings, MfpApiClient, RouteNavigationRequest, RouteNavigationResponse, TCodeAxes } from './api';
 
 export type Route = 'runtime' | 'media' | 'scripts' | 'outputs' | 'settings' | 'logs';
 export type Status = 'online' | 'connecting' | 'offline' | 'warning';
@@ -41,6 +41,8 @@ export interface RuntimeSourceRoute {
   loopEnabled: boolean;
   scriptId: string | null;
   scriptMatchMode: ScriptMatchMode;
+  syncOnScriptResourceChanged?: boolean;
+  detachedScriptAxes?: string[];
 }
 
 export type ScriptMatchMode = 'exact' | 'fuzzy' | 'manual' | 'global';
@@ -67,6 +69,7 @@ export interface OutputTarget {
   sentFrames: number;
   droppedFrames: number;
   coalescedFrames: number;
+  supersededFrames?: number;
   failedFrames: number;
   reconnects: number;
   lastSentAt: string;
@@ -79,6 +82,11 @@ export interface OutputTarget {
   actuatorType?: string;
   actuatorIndex?: number;
   durationMilliseconds?: number;
+  tcodeAxes?: TCodeAxes | null;
+  tcodeOutputPrecision?: number | null;
+  sendDirtyValuesOnly?: boolean;
+  offloadElapsedTime?: boolean;
+  updateType?: string | null;
 }
 
 export interface MediaSourceInput {
@@ -108,6 +116,11 @@ export interface OutputTargetInput {
   actuatorType?: string;
   actuatorIndex?: number;
   durationMilliseconds?: number;
+  tcodeAxes?: TCodeAxes | null;
+  tcodeOutputPrecision?: number | null;
+  sendDirtyValuesOnly?: boolean;
+  offloadElapsedTime?: boolean;
+  updateType?: string | null;
 }
 
 export interface DeviceAxisSetting {
@@ -120,6 +133,17 @@ export interface DeviceAxisSetting {
   limitMinimum: number;
   limitMaximum: number;
   maximumTravel: number | null;
+  linkAxis?: string | null;
+  linkHasPriority?: boolean;
+  autoHomeEnabled?: boolean;
+  autoHomeInsideScript?: boolean;
+  autoHomeDelay?: number;
+  autoHomeDuration?: number;
+  autoHomeTarget?: number | null;
+  smartLimitInputAxis?: string | null;
+  smartLimitMode?: string | null;
+  smartLimitTarget?: number | null;
+  smartLimitPoints?: { x: number; y: number }[] | null;
   motionProvider?: string | null;
   motionProviderWithoutScript?: boolean;
   motionProviderWithAxis?: string | null;
@@ -168,6 +192,11 @@ export interface AppState {
   scriptFolders: string[];
   outputs: OutputTarget[];
   runtimeRoutes: RuntimeSourceRoute[];
+  routeNavigationSupported?: boolean;
+  internalNavigationClockLoaded?: boolean;
+  internalClockDurationSeconds?: number;
+  internalSegmentSupported?: boolean;
+  observedHttpSegmentSupported?: boolean;
   deviceAxes: DeviceAxisSetting[];
   logs: ActivityLog[];
   health: HealthCheck[];
@@ -322,6 +351,7 @@ export function createMockStore() {
       window.history.replaceState({}, '', `#${route}`);
       notify('route');
     },
+    acceptInternalClockStatus(_status: StatusResponse) { /* Demo never sends shared-clock commands. */ },
     togglePlayback() {
       state.playing = !state.playing;
       appendLog('info', state.playing ? 'Playback resumed at 60 Hz' : 'Playback paused', 'runtime');
@@ -409,7 +439,7 @@ export function createMockStore() {
         deviceId: input.deviceId ?? null,
         hasSecretValue: Boolean(input.secretValue),
         controls: input.kind.toLowerCase() === 'internal'
-          ? { canPlayPause: false, canSeek: false, canSetPlaybackSpeed: false, canLoop: false }
+          ? { canPlayPause: false, canSeek: false, canSetPlaybackSpeed: false, canLoop: true }
           : { canPlayPause: true, canSeek: true, canSetPlaybackSpeed: input.kind.toLowerCase() === 'ofs', canLoop: true },
       };
       state.media = [source, ...state.media];
@@ -488,6 +518,9 @@ export function createMockStore() {
       notify('status');
       return source;
     },
+    async navigateRoute(_id: string, _script: string, _request: RouteNavigationRequest): Promise<RouteNavigationResponse> {
+      throw new Error('Route navigation requires an available server.');
+    },
     async setRuntimeRoutes(routes: RuntimeSourceRoute[]): Promise<RuntimeSourceRoute[]> {
       const outputs = new Set<string>();
       const resolvedRoutes = routes.map((route): RuntimeSourceRoute => {
@@ -518,13 +551,14 @@ export function createMockStore() {
     async setRuntimeScript(sourceId: string, scriptId: string | null): Promise<RuntimeSourceRoute[]> {
       if (!state.runtimeRoutes.some((route) => route.sourceId === sourceId)) throw new Error('Runtime route not found.');
       const routes = state.runtimeRoutes.map((route) => route.sourceId === sourceId
-        ? { ...route, scriptId, scriptMatchMode: 'manual' as const } : route);
+        ? { ...route, scriptId, scriptMatchMode: 'manual' as const,
+          detachedScriptAxes: scriptId === route.scriptId ? route.detachedScriptAxes : undefined } : route);
       return this.setRuntimeRoutes(routes);
     },
     async setRuntimeScriptMatchMode(sourceId: string, scriptMatchMode: ScriptMatchMode): Promise<RuntimeSourceRoute[]> {
       if (!state.runtimeRoutes.some((route) => route.sourceId === sourceId)) throw new Error('Runtime route not found.');
       const routes = state.runtimeRoutes.map((route) => route.sourceId === sourceId
-        ? { ...route, scriptMatchMode } : route);
+        ? { ...route, scriptMatchMode, detachedScriptAxes: scriptMatchMode === 'manual' ? route.detachedScriptAxes : undefined } : route);
       return this.setRuntimeRoutes(routes);
     },
     async createOutputTarget(input: OutputTargetInput): Promise<OutputTarget> {
@@ -552,6 +586,9 @@ export function createMockStore() {
         actuatorType: input.actuatorType,
         actuatorIndex: input.actuatorIndex,
         durationMilliseconds: input.durationMilliseconds,
+        tcodeAxes: input.tcodeAxes,
+        tcodeOutputPrecision: input.tcodeOutputPrecision,
+        sendDirtyValuesOnly: input.sendDirtyValuesOnly, offloadElapsedTime: input.offloadElapsedTime, updateType: input.updateType,
       };
       state.outputs = [output, ...state.outputs];
       appendLog('info', `Added ${output.name}`, 'outputs');
@@ -574,6 +611,11 @@ export function createMockStore() {
       output.actuatorType = input.actuatorType;
       output.actuatorIndex = input.actuatorIndex;
       output.durationMilliseconds = input.durationMilliseconds;
+      output.tcodeAxes = input.tcodeAxes;
+      output.tcodeOutputPrecision = input.tcodeOutputPrecision;
+      output.sendDirtyValuesOnly = input.sendDirtyValuesOnly;
+      output.offloadElapsedTime = input.offloadElapsedTime;
+      output.updateType = input.updateType;
       output.status = input.enabled && input.autoConnect ? 'online' : 'offline';
       output.signal = output.status === 'online' ? 86 : 0;
       output.lastPacket = output.status === 'online' ? 'Just now' : 'Never';
@@ -733,10 +775,10 @@ export function createRemoteStore(client: MfpApiClient) {
     name: source.name,
     kind: source.kind,
     endpoint: source.endpoint || '(internal)',
-    status: statusFromConnection(source.connected, source.lastError),
+    status: source.clockStale ? 'warning' : statusFromConnection(source.connected, source.lastError),
     latency: source.connected ? 18 : 0,
     capabilities: [source.implementationStatus, source.integration].filter(Boolean),
-    error: source.lastError ?? undefined,
+    error: source.clockStale ? 'Media clock is stale; routed output is suspended.' : source.lastError ?? undefined,
     enabled: source.enabled,
     autoConnect: source.autoConnect,
     deviceId: source.deviceId,
@@ -768,6 +810,7 @@ export function createRemoteStore(client: MfpApiClient) {
     sentFrames: target.sentFrames ?? 0,
     droppedFrames: target.droppedFrames ?? 0,
     coalescedFrames: target.coalescedFrames ?? target.droppedFrames ?? 0,
+    supersededFrames: target.supersededFrames ?? 0,
     failedFrames: target.failedFrames ?? 0,
     reconnects: target.reconnects ?? 0,
     lastSentAt: target.lastSentAtUtc ? new Date(target.lastSentAtUtc).toLocaleTimeString() : 'Never',
@@ -780,6 +823,9 @@ export function createRemoteStore(client: MfpApiClient) {
     actuatorType: target.actuatorType,
     actuatorIndex: target.actuatorIndex,
     durationMilliseconds: target.durationMilliseconds,
+    tcodeAxes: target.tcodeAxes,
+    tcodeOutputPrecision: target.tcodeOutputPrecision,
+    sendDirtyValuesOnly: target.sendDirtyValuesOnly, offloadElapsedTime: target.offloadElapsedTime, updateType: target.updateType,
   });
   const axisFromResponse = (axis: ApiDeviceAxis): DeviceAxisSetting => ({
     axis: axis.axis,
@@ -791,6 +837,17 @@ export function createRemoteStore(client: MfpApiClient) {
     limitMinimum: axis.limitMinimum,
     limitMaximum: axis.limitMaximum,
     maximumTravel: axis.maximumTravel ?? null,
+    linkAxis: axis.linkAxis ?? null,
+    linkHasPriority: axis.linkHasPriority ?? false,
+    autoHomeEnabled: axis.autoHomeEnabled,
+    autoHomeInsideScript: axis.autoHomeInsideScript,
+    autoHomeDelay: axis.autoHomeDelay,
+    autoHomeDuration: axis.autoHomeDuration,
+    autoHomeTarget: axis.autoHomeTarget,
+    smartLimitInputAxis: axis.smartLimitInputAxis,
+    smartLimitMode: axis.smartLimitMode,
+    smartLimitTarget: axis.smartLimitTarget,
+    smartLimitPoints: axis.smartLimitPoints,
     motionProvider: axis.motionProvider ?? null,
     motionProviderWithoutScript: axis.motionProviderWithoutScript ?? false,
     motionProviderWithAxis: axis.motionProviderWithAxis ?? null,
@@ -815,6 +872,8 @@ export function createRemoteStore(client: MfpApiClient) {
     const script = state.scripts.find((item) => item.name === status.script) ?? state.nowPlaying;
     state.playing = playing;
     state.engineRunning = status.state.toLowerCase() !== 'stopped';
+    state.internalNavigationClockLoaded = status.script !== null && status.durationSeconds > 0;
+    state.internalClockDurationSeconds = state.internalNavigationClockLoaded ? status.durationSeconds : 0;
     state.elapsed = status.positionSeconds;
     state.axisValues = { ...status.axes };
     state.nowPlaying = { ...script, name: status.script ?? script.name, duration: formatTime(status.durationSeconds), axes: Object.keys(status.axes).length };
@@ -840,6 +899,8 @@ export function createRemoteStore(client: MfpApiClient) {
     loopEnabled: route.loopEnabled,
     scriptId: route.scriptId ?? null,
     scriptMatchMode: route.scriptMatchMode ?? 'global',
+    syncOnScriptResourceChanged: route.syncOnScriptResourceChanged,
+    detachedScriptAxes: route.detachedScriptAxes,
   });
   const replaceMediaSource = (response: ApiMediaSource) => {
     const source = mediaFromResponse(response);
@@ -882,6 +943,9 @@ export function createRemoteStore(client: MfpApiClient) {
     actuatorType: input.actuatorType || 'Vibrate',
     actuatorIndex: input.actuatorIndex ?? 0,
     durationMilliseconds: input.durationMilliseconds ?? 50,
+    tcodeAxes: input.tcodeAxes,
+    tcodeOutputPrecision: input.tcodeOutputPrecision,
+    sendDirtyValuesOnly: input.sendDirtyValuesOnly, offloadElapsedTime: input.offloadElapsedTime, updateType: input.updateType,
   });
   const axisRequest = (input: DeviceAxisSetting): ApiDeviceAxisRequest => ({
     axis: input.axis,
@@ -893,6 +957,17 @@ export function createRemoteStore(client: MfpApiClient) {
     limitMinimum: input.limitMinimum,
     limitMaximum: input.limitMaximum,
     maximumTravel: input.maximumTravel,
+    linkAxis: input.linkAxis,
+    linkHasPriority: input.linkHasPriority,
+    autoHomeEnabled: input.autoHomeEnabled,
+    autoHomeInsideScript: input.autoHomeInsideScript,
+    autoHomeDelay: input.autoHomeDelay,
+    autoHomeDuration: input.autoHomeDuration,
+    autoHomeTarget: input.autoHomeTarget,
+    smartLimitInputAxis: input.smartLimitInputAxis,
+    smartLimitMode: input.smartLimitMode,
+    smartLimitTarget: input.smartLimitTarget,
+    smartLimitPoints: input.smartLimitPoints,
     motionProvider: input.motionProvider,
     motionProviderWithoutScript: input.motionProviderWithoutScript,
     motionProviderWithAxis: input.motionProviderWithAxis,
@@ -924,6 +999,7 @@ export function createRemoteStore(client: MfpApiClient) {
     getState: () => state,
     subscribe(listener: Listener) { listeners.add(listener); listener(state, 'full'); return () => listeners.delete(listener); },
     setRoute(route: Route) { state.route = route; window.history.replaceState({}, '', `#${route}`); notify('route'); },
+    acceptInternalClockStatus(status: StatusResponse) { applyStatus(status); },
     togglePlayback() { command(() => client.command(state.playing ? 'pause' : 'play'), state.playing ? 'Playback paused' : 'Playback resumed'); },
     toggleEngine() { appendLog('warn', 'Engine lifecycle is owned by the server process'); notify('status'); },
     loadScript(script: ScriptResource) { command(() => client.loadScript(script.id), `Loaded ${script.name}`); },
@@ -1054,6 +1130,13 @@ export function createRemoteStore(client: MfpApiClient) {
       notify(state.route === 'runtime' ? 'status' : 'full');
       return source;
     },
+    async navigateRoute(id: string, script: string, request: RouteNavigationRequest): Promise<RouteNavigationResponse> {
+      if (!state.routeNavigationSupported || !state.runtimeRoutes.some(route => route.sourceId === id && route.scriptId === script))
+        throw new Error('The named route changed or navigation is unavailable.');
+      // Do not set or retry a position until the server confirms it. Normal
+      // runtime status refresh remains authoritative for the current clock.
+      return client.navigateRoute(id, request);
+    },
     async setRuntimeRoutes(routes: RuntimeSourceRoute[]): Promise<RuntimeSourceRoute[]> {
       const updated = await client.updateRuntimeRoutes(routes);
       state.runtimeRoutes = updated.map(routeFromResponse);
@@ -1068,13 +1151,14 @@ export function createRemoteStore(client: MfpApiClient) {
     async setRuntimeScript(sourceId: string, scriptId: string | null): Promise<RuntimeSourceRoute[]> {
       if (!state.runtimeRoutes.some((route) => route.sourceId === sourceId)) throw new Error('Runtime route not found.');
       const routes = state.runtimeRoutes.map((route) => route.sourceId === sourceId
-        ? { ...route, scriptId, scriptMatchMode: 'manual' as const } : route);
+        ? { ...route, scriptId, scriptMatchMode: 'manual' as const,
+          detachedScriptAxes: scriptId === route.scriptId ? route.detachedScriptAxes : undefined } : route);
       return this.setRuntimeRoutes(routes);
     },
     async setRuntimeScriptMatchMode(sourceId: string, scriptMatchMode: ScriptMatchMode): Promise<RuntimeSourceRoute[]> {
       if (!state.runtimeRoutes.some((route) => route.sourceId === sourceId)) throw new Error('Runtime route not found.');
       const routes = state.runtimeRoutes.map((route) => route.sourceId === sourceId
-        ? { ...route, scriptMatchMode } : route);
+        ? { ...route, scriptMatchMode, detachedScriptAxes: scriptMatchMode === 'manual' ? route.detachedScriptAxes : undefined } : route);
       return this.setRuntimeRoutes(routes);
     },
     async createOutputTarget(input: OutputTargetInput): Promise<OutputTarget> {
@@ -1155,6 +1239,9 @@ export function createRemoteStore(client: MfpApiClient) {
     async connect() {
       const capabilities: ApiCapabilities = await client.getCapabilities();
       socketPath = capabilities.webSocketPath;
+      state.routeNavigationSupported = capabilities.commands?.includes('runtime.navigate') ?? false;
+      state.internalSegmentSupported = capabilities.commands?.includes('runtime.segment-loop.internal') ?? false;
+      state.observedHttpSegmentSupported = capabilities.commands?.includes('runtime.segment-loop.observed-http') ?? false;
       await refresh();
       openSocket();
     },

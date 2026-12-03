@@ -75,6 +75,7 @@ public sealed class ButtplugOutputAdapter : IOutputTargetAdapter, IAsyncDisposab
     private Task? _receiveLoop;
     private Task? _worker;
     private TaskCompletionSource<int>? _serverInfo;
+    private Exception? _sessionFault;
     private int _connected;
     private int _disposed;
     private int _messageId;
@@ -124,6 +125,7 @@ public sealed class ButtplugOutputAdapter : IOutputTargetAdapter, IAsyncDisposab
             await StopSessionCoreAsync(CancellationToken.None, sendStop: false).ConfigureAwait(false);
             ClearDevices();
             LastError = null;
+            Volatile.Write(ref _sessionFault, null);
             using var timeout = CreateTimeout(cancellationToken, _options.Transport.ConnectTimeout);
             var sessionCancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
             var socket = new ClientWebSocket();
@@ -147,7 +149,6 @@ public sealed class ButtplugOutputAdapter : IOutputTargetAdapter, IAsyncDisposab
                     throw new InvalidDataException(
                         $"The Buttplug server only supports protocol version {version}; version {MessageVersion} is required.");
 
-                Volatile.Write(ref _connected, 1);
                 // Request the current inventory before starting a scan. This
                 // covers already-connected devices while DeviceAdded handles
                 // devices discovered during the scan.
@@ -155,10 +156,10 @@ public sealed class ButtplugOutputAdapter : IOutputTargetAdapter, IAsyncDisposab
                     timeout.Token).ConfigureAwait(false);
                 await SendEnvelopeAsync("StartScanning", new { Id = NextMessageId() },
                     timeout.Token).ConfigureAwait(false);
+                Volatile.Write(ref _connected, 1);
+                if (Volatile.Read(ref _sessionFault) is { } fault)
+                    throw new InvalidDataException("The Buttplug protocol failed during handshake.", fault);
                 _worker = ProcessQueueAsync(sessionCancellation.Token);
-                if (!IsConnected)
-                    throw new InvalidDataException(LastError ??
-                        "The Buttplug server closed the protocol session during handshake.");
                 return new(true);
             }
             catch
@@ -168,6 +169,10 @@ public sealed class ButtplugOutputAdapter : IOutputTargetAdapter, IAsyncDisposab
                 if (ReferenceEquals(_socket, socket))
                     _socket = null;
                 _sessionCancellation = null;
+                if (_receiveLoop is not null)
+                    await _receiveLoop.ConfigureAwait(false);
+                _receiveLoop = null;
+                sessionCancellation.Dispose();
                 throw;
             }
         }
@@ -178,8 +183,11 @@ public sealed class ButtplugOutputAdapter : IOutputTargetAdapter, IAsyncDisposab
         catch (Exception exception)
         {
             Volatile.Write(ref _connected, 0);
-            LastError = exception.Message;
-            throw new OutputTransportException(Id, "connect", exception);
+            // A malformed message can abort the socket while the handshake is
+            // still sending. Report the protocol failure, not the later write error.
+            var cause = Volatile.Read(ref _sessionFault) ?? exception;
+            LastError = cause.Message;
+            throw new OutputTransportException(Id, "connect", cause);
         }
         finally
         {
@@ -409,7 +417,7 @@ public sealed class ButtplugOutputAdapter : IOutputTargetAdapter, IAsyncDisposab
                     HandleEnvelope(envelope);
                 }
             }
-            if (!cancellationToken.IsCancellationRequested && IsConnected)
+            if (!cancellationToken.IsCancellationRequested && (IsConnected || _serverInfo is not null))
                 HandleFault(new IOException("The Buttplug WebSocket closed unexpectedly."));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
@@ -464,9 +472,7 @@ public sealed class ButtplugOutputAdapter : IOutputTargetAdapter, IAsyncDisposab
         if (TryGetProperty(envelope, "Error", out var error))
         {
             var message = GetString(error, "ErrorMessage") ?? "Buttplug server returned an error.";
-            _serverInfo?.TrySetException(new InvalidOperationException(message));
-            if (IsConnected)
-                HandleFault(new InvalidOperationException(message));
+            HandleFault(new InvalidOperationException(message));
         }
     }
 
@@ -547,10 +553,12 @@ public sealed class ButtplugOutputAdapter : IOutputTargetAdapter, IAsyncDisposab
 
     private void HandleFault(Exception exception)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _disposed) != 0
+            || Interlocked.CompareExchange(ref _sessionFault, exception, null) is not null)
             return;
         Volatile.Write(ref _connected, 0);
         LastError = exception.Message;
+        _serverInfo?.TrySetException(exception);
         // Stop both background loops after an unsolicited protocol failure. The
         // lifecycle owner remains responsible for closing and disposing the
         // socket, so this method never waits on a loop that may be the caller.

@@ -1,0 +1,6 @@
+case_id,sample_index,monotonic_us,media_position_ms,route_id,axis,raw_script_value,final_value,state,sync_active,auto_home_active,speed_limited
+synthetic-l0,0,0,0,internal,L0,0.2,0.35,paused,false,false,false
+synthetic-l0,1,50000,50,internal,L0,0.35,0.425,playing,false,false,false
+synthetic-l0,2,150000,150,internal,L0,0.65,0.575,playing,false,false,false
+synthetic-l0,3,210000,150,internal,L0,0.65,0.575,paused,false,false,false
+synthetic-l0,4,211000,25,internal,L0,0.275,0.3875,paused,false,false,false

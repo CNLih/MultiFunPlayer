@@ -159,6 +159,16 @@ h2 { margin-bottom: 7px; font-size: 17px; line-height: 1.25; }
 .routed-progress input[type="range"] { width: 100%; margin: 0; accent-color: var(--teal); }
 .routed-progress > div { display: flex; justify-content: space-between; margin-top: 4px; color: var(--subtle); font-size: 10px; font-variant-numeric: tabular-nums; }
 .routed-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.route-navigation { margin-top: 14px; color: var(--muted); font-size: 12px; }
+.route-navigation summary { cursor: pointer; }
+.route-navigation p { margin: 8px 0 0; }
+.route-navigation fieldset { min-width: 0; border: 0; padding: 0; margin: 10px 0 0; display: flex; flex-wrap: wrap; gap: 9px; align-items: flex-end; }
+.route-navigation label:not(.toggle-option) { display: grid; gap: 4px; min-width: 0; }
+.route-navigation input:not([type="checkbox"]), .route-navigation select { max-width: 100%; min-width: 0; padding: 6px; border: 1px solid var(--line); border-radius: 4px; background: #0d161c; color: var(--text); }
+.route-segment input[type="number"] { width: 10em; }
+.route-segment [data-segment-status] { overflow-wrap: anywhere; }
+.segment-clock-controls:not(:has(button:not([hidden]))) { display: none; }
+.segment-clock-controls { margin-top: 10px; }
 .routed-controls .button { min-width: 72px; }
 .toggle-option { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; }
 .toggle-option input { accent-color: var(--teal); }
@@ -200,6 +210,7 @@ h2 { margin-bottom: 7px; font-size: 17px; line-height: 1.25; }
 .log-list { padding: 0 24px; }
 .log-row { display: grid; grid-template-columns: 67px 55px minmax(0, 1fr) 105px; align-items: center; gap: 10px; min-height: 42px; border-top: 1px solid var(--line-soft); font-size: 11px; }
 .log-time, .log-source { color: var(--subtle); font-variant-numeric: tabular-nums; }
+.log-source { overflow-wrap: anywhere; }
 .log-level { width: fit-content; padding: 2px 5px; border-radius: 3px; font-size: 9px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
 .level-info { background: var(--teal-soft); color: var(--teal); }
 .level-warn { background: var(--amber-soft); color: var(--amber); }

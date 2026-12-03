@@ -62,10 +62,13 @@ public sealed class IdleSchedulingTests
             using var ticker = new RuntimeRouteTicker(routes, sources, outputs, engine, evaluator,
                 new ConfigurationBuilder().Build(), NullLogger<RuntimeRouteTicker>.Instance);
             long Sent() => outputs.List().Single().SentFrames;
+            // Load may already have published the pre-route global snapshot.
+            // Wait for the ticker's own first frame before measuring idle.
+            var beforeTicker = Sent();
             await ticker.StartAsync(CancellationToken.None);
             try
             {
-                await WaitUntil(() => Sent() > 0);
+                await WaitUntil(() => Sent() > beforeTicker);
                 var sent = Sent();
                 await Task.Delay(160);
                 Assert.Equal(sent, Sent());

@@ -43,7 +43,12 @@ public sealed record OutputTargetDefinition(
     uint? DeviceIndex = null,
     string ActuatorType = "Vibrate",
     uint ActuatorIndex = 0,
-    int DurationMilliseconds = 50);
+    int DurationMilliseconds = 50,
+    IReadOnlyDictionary<string, TCodeAxisSettings>? TCodeAxes = null,
+    int? TCodeOutputPrecision = null,
+    bool SendDirtyValuesOnly = false,
+    bool OffloadElapsedTime = false,
+    string? UpdateType = null);
 
 /// <summary>
 /// Owns configured output transports and their engine sink registrations.
@@ -52,13 +57,13 @@ public sealed record OutputTargetDefinition(
 /// </summary>
 public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
 {
-    private const string StoreFile = "output-targets.json";
+    internal const string StoreFile = "output-targets.json";
     private static readonly HashSet<string> SupportedProtocols =
         new(StringComparer.OrdinalIgnoreCase)
         { "tcp", "udp", "websocket", "file", "serial", "the-handy", "buttplug" };
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<string, RuntimeTarget> _targets = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _runtimeRoutedOutputs = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, RuntimeSourceRouteDefinition> _runtimeRoutedOutputs = new(StringComparer.OrdinalIgnoreCase);
     private readonly StorageOptions _storage;
     private readonly HeadlessPlayerEngine _engine;
     private readonly ILogger<OutputTargetRegistry> _logger;
@@ -94,11 +99,29 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
 
     public event Action? Changed;
 
-    public bool HasConnectedRoute(IEnumerable<string> outputIds)
+    internal (bool Connected, bool Polled) GetConnectedRoute(RuntimeSourceRouteDefinition route)
     {
         _gate.Wait();
-        try { return outputIds.Any(id => _targets.TryGetValue(id, out var target)
-            && target.Sink is not null && (target.Transport?.IsConnected == true || target.Adapter?.IsConnected == true)); }
+        try
+        {
+            var fixedConnected = false;
+            foreach (var id in route.OutputIds)
+            {
+                if (!IsCurrentRoute(id, route) || !_targets.TryGetValue(id, out var target)
+                    || target.Sink is null || !(target.Transport?.IsConnected == true || target.Adapter?.IsConnected == true))
+                    continue;
+                if (target.Sink is PolledTCodeOutputSink)
+                {
+                    if (route.ScriptId is not null)
+                        return (true, true);
+                }
+                else
+                {
+                    fixedConnected = true;
+                }
+            }
+            return (fixedConnected, false);
+        }
         finally { _gate.Release(); }
     }
 
@@ -123,18 +146,26 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
         finally { _gate.Release(); }
     }
 
-    public async Task SetRuntimeRoutedOutputsAsync(IEnumerable<string> outputIds,
+    internal async Task SetRuntimeRoutedOutputsAsync(IEnumerable<RuntimeSourceRouteDefinition> routes,
         CancellationToken cancellationToken = default)
     {
-        var routed = new HashSet<string>(outputIds, StringComparer.OrdinalIgnoreCase);
+        var routed = new Dictionary<string, RuntimeSourceRouteDefinition>(StringComparer.OrdinalIgnoreCase);
+        foreach (var route in routes)
+            foreach (var id in route.OutputIds)
+                routed[id] = route;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            _runtimeRoutedOutputs.Clear();
-            _runtimeRoutedOutputs.UnionWith(routed);
+            var previous = _runtimeRoutedOutputs;
+            _runtimeRoutedOutputs = routed;
             foreach (var target in _targets.Values)
             {
-                if (_runtimeRoutedOutputs.Contains(target.Definition.Id))
+                var id = target.Definition.Id;
+                var route = routed.GetValueOrDefault(id);
+                if (!ReferenceEquals(previous.GetValueOrDefault(id), route)
+                    && target.Sink is PolledTCodeOutputSink polled)
+                    polled.InvalidateTimeline();
+                if (route is not null)
                 {
                     target.Registration?.Dispose();
                     target.Registration = null;
@@ -145,27 +176,49 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
                 }
             }
         }
-        finally
-        {
-            _gate.Release();
-        }
+        finally { _gate.Release(); }
     }
 
-    public bool PublishRouted(string outputId, OutputFrame frame)
+    private bool IsCurrentRoute(string id, RuntimeSourceRouteDefinition route)
+        => ReferenceEquals(_runtimeRoutedOutputs.GetValueOrDefault(id), route);
+
+    internal bool PublishRouted(RuntimeSourceRouteDefinition route, string outputId, OutputFrame frame)
     {
         _gate.Wait();
         try
         {
             if (!_targets.TryGetValue(outputId, out var target) || target.Sink is null
-                || !_runtimeRoutedOutputs.Contains(outputId))
+                || !IsCurrentRoute(outputId, route)
+                || !(target.Transport?.IsConnected == true || target.Adapter?.IsConnected == true)
+                || (target.Sink is PolledTCodeOutputSink && (route.ScriptId is null || frame.PolledAxisEvents is null)))
                 return false;
-            target.Sink.Publish(frame);
-            return true;
+            try
+            {
+                target.Sink.Publish(frame);
+                return true;
+            }
+            catch (Exception exception) when (exception is IOException or InvalidOperationException)
+            {
+                target.LastError = exception.Message;
+                _logger.LogDebug(exception, "Skipping failed output {TargetId} in routed playback.", outputId);
+                return false;
+            }
         }
-        finally
+        finally { _gate.Release(); }
+    }
+
+    internal void InvalidateRoutedTimeline(RuntimeSourceRouteDefinition route, bool polledOnly = false)
+    {
+        _gate.Wait();
+        try
         {
-            _gate.Release();
+            foreach (var id in route.OutputIds)
+                if (IsCurrentRoute(id, route) && _targets.TryGetValue(id, out var target)
+                    && target.Sink is IOutputTimelineControl timeline
+                    && (!polledOnly || target.Sink is PolledTCodeOutputSink))
+                    timeline.InvalidateTimeline();
         }
+        finally { _gate.Release(); }
     }
 
     public int PublishPose(OutputFrame frame, string? targetId = null)
@@ -176,9 +229,9 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
             var sent = 0;
             if (!string.IsNullOrWhiteSpace(targetId))
             {
-                if (_targets.TryGetValue(targetId, out var target) && target.Sink is not null)
+                if (_targets.TryGetValue(targetId, out var target) && target.Sink is not null and not PolledTCodeOutputSink)
                 {
-                    target.Sink.Publish(frame);
+                    PublishOverride(target.Sink, frame);
                     sent++;
                 }
                 return sent;
@@ -186,11 +239,11 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
 
             foreach (var target in _targets.Values)
             {
-                if (target.Sink is not null && (target.Transport?.IsConnected == true || target.Adapter?.IsConnected == true))
+                if (target.Sink is not null and not PolledTCodeOutputSink && (target.Transport?.IsConnected == true || target.Adapter?.IsConnected == true))
                 {
                     try
                     {
-                        target.Sink.Publish(frame);
+                        PublishOverride(target.Sink, frame);
                         sent++;
                     }
                     catch { }
@@ -202,6 +255,15 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
         {
             _gate.Release();
         }
+    }
+
+    private static void PublishOverride(IOutputSink sink, OutputFrame frame)
+    {
+        // A deliberate pose may not be coalesced with playback observations.
+        if (sink is RateLimitedOutputSink cadence)
+            cadence.PublishPose(frame);
+        else
+            sink.Publish(frame with { StartsNewTimeline = true });
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -535,15 +597,23 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
                 target.Transport = transport;
                 if (registerSink)
                 {
-                    var sink = new RateLimitedOutputSink(new TCodeOutputSink(transport),
+                    var axes = new TCodeAxisPolicy(target.Definition.TCodeAxes);
+                    IOutputSink sink = IsPolled(target.Definition)
+                        ? new PolledTCodeOutputSink(transport, axes, target.Definition.TCodeOutputPrecision)
+                        : new RateLimitedOutputSink(new TCodeOutputSink(transport,
+                        formatting: new() { OutputPrecision = target.Definition.TCodeOutputPrecision,
+                            OffloadElapsedTime = target.Definition.OffloadElapsedTime },
+                        axes: axes,
+                        maximumFrameAge: target.Definition.Protocol.Equals("file", StringComparison.OrdinalIgnoreCase)
+                            ? null : TimeSpan.FromMilliseconds(250),
+                        sendDirtyValuesOnly: target.Definition.SendDirtyValuesOnly),
                         target.Definition.UpdateRateHz, _engineTickHz);
-                    sink.Faulted += exception =>
+                    ((IOutputSinkFaults)sink).Faulted += exception =>
                     {
                         target.LastError = exception.Message;
                         target.Registration?.Dispose();
                         target.Registration = null;
-                        // The sink owns disposal of the failed transport. Mark it
-                        // unavailable so the next connect call rebuilds both.
+                        // The sink owns disposal; reconnect will replace the failed sink.
                         target.Transport = null;
                     };
                     target.Sink = sink;
@@ -572,12 +642,12 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
 
     private void RegisterWithEngine(RuntimeTarget target)
     {
-        if (target.Sink is not null && target.Registration is null
-            && !_runtimeRoutedOutputs.Contains(target.Definition.Id))
+        if (target.Sink is not null and not PolledTCodeOutputSink && target.Registration is null
+            && !_runtimeRoutedOutputs.ContainsKey(target.Definition.Id))
         {
             target.Registration = _engine.AddSink(target.Sink);
             var snapshot = _engine.Current;
-            if (snapshot.Values.Count > 0)
+            if (snapshot.Values.Count > 0 && _engine.CanPublishSnapshot(snapshot))
                 target.Sink.Publish(new OutputFrame(snapshot.Position, snapshot.Values));
         }
     }
@@ -691,8 +761,11 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
             || string.IsNullOrEmpty(uri.Host) || uri.Port is < 1 or > 65535
             || !string.IsNullOrEmpty(uri.UserInfo))
             throw new ArgumentException("TCP/UDP output requires host:port.", nameof(endpoint));
-        return (uri.Host, uri.Port);
+        return (uri.IdnHost, uri.Port);
     }
+
+    private static bool IsPolled(OutputTargetDefinition definition)
+        => string.Equals(definition.UpdateType, "PolledUpdate", StringComparison.OrdinalIgnoreCase);
 
     private string? ValidateDefinition(OutputTargetDefinition definition)
     {
@@ -701,6 +774,32 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
             return basic;
         try
         {
+            if (definition.UpdateType is { } type && !type.Equals("FixedUpdate", StringComparison.OrdinalIgnoreCase)
+                && !IsPolled(definition))
+                return "updateType must be FixedUpdate or PolledUpdate.";
+            if (IsPolled(definition))
+            {
+                if (!definition.Protocol.Equals("tcp", StringComparison.OrdinalIgnoreCase))
+                    return "PolledUpdate is only supported for named TCP routes.";
+                if (definition.SendDirtyValuesOnly || definition.OffloadElapsedTime)
+                    return "FixedUpdate timing options cannot be used with PolledUpdate.";
+            }
+            if ((definition.SendDirtyValuesOnly || definition.OffloadElapsedTime || definition.UpdateType is not null)
+                && definition.Protocol.ToLowerInvariant() is ("the-handy" or "buttplug"))
+                return "Fixed TCode options are only supported for TCode outputs.";
+            if (definition.TCodeOutputPrecision is { } precision)
+            {
+                if (definition.Protocol.ToLowerInvariant() is "the-handy" or "buttplug")
+                    return "tcodeOutputPrecision is only supported for TCode outputs.";
+                if (precision is < 1 or > 8)
+                    return "tcodeOutputPrecision must be between 1 and 8 digits.";
+            }
+            if (definition.TCodeAxes is { Count: > 0 })
+            {
+                if (definition.Protocol.ToLowerInvariant() is "the-handy" or "buttplug")
+                    return "tcodeAxes is only supported for TCode outputs.";
+                _ = new TCodeAxisPolicy(definition.TCodeAxes);
+            }
             switch (definition.Protocol.ToLowerInvariant())
             {
                 case "tcp":
@@ -824,9 +923,11 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
             sentFrames, droppedFrames, failedFrames, target.Reconnects, lastSentAtUtc,
             target.Definition.DeviceName, target.Definition.DeviceIndex,
             target.Definition.ActuatorType, target.Definition.ActuatorIndex,
-            target.Definition.DurationMilliseconds)
+            target.Definition.DurationMilliseconds, target.Definition.TCodeAxes, target.Definition.TCodeOutputPrecision,
+            target.Definition.SendDirtyValuesOnly, target.Definition.OffloadElapsedTime, target.Definition.UpdateType)
         {
-            CoalescedFrames = droppedFrames
+            CoalescedFrames = droppedFrames,
+            SupersededFrames = target.SupersededFrames + ((target.Sink as IOutputSinkQueueDiagnostics)?.SupersededFrames ?? 0)
         };
     }
 
@@ -842,6 +943,7 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
         target.SentFrames += diagnostics.SentFrames;
         target.DroppedFrames += diagnostics.DroppedFrames;
         target.FailedFrames += diagnostics.FailedFrames;
+        target.SupersededFrames += (target.Sink as IOutputSinkQueueDiagnostics)?.SupersededFrames ?? 0;
         if (diagnostics.LastSentAtUtc is { } lastSent
             && (target.LastSentAtUtc is null || lastSent > target.LastSentAtUtc.Value))
             target.LastSentAtUtc = lastSent;
@@ -863,6 +965,7 @@ public sealed class OutputTargetRegistry : IHostedService, IAsyncDisposable
         public long SentFrames { get; set; }
         public long DroppedFrames { get; set; }
         public long FailedFrames { get; set; }
+        public long SupersededFrames { get; set; }
         public DateTimeOffset? LastSentAtUtc { get; set; }
     }
 }

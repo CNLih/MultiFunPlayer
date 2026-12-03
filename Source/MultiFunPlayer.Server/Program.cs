@@ -145,7 +145,7 @@ public static class ServerProgram
             var hz = ServerOptions.ResolveTickHz(config);
             return Results.Ok(new CapabilitiesResponse("v1", hz,
                 ["play", "pause", "stop", "seek", "load", "media.play", "media.pause", "media.seek",
-                    "media.speed", "runtime.routes"],
+                    "media.speed", "runtime.routes", "runtime.navigate", "runtime.segment-loop.internal", "runtime.segment-loop.observed-http"],
                 ["funscript", .. InfrastructureCapabilities.All.Where(capability => capability.Available).Select(capability => capability.Id)],
                 !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MFP_AUTH_TOKEN")), "/hubs/state"));
         });
@@ -302,10 +302,46 @@ public static class ServerProgram
         {
             var routes = (request.Routes ?? []).Select(route => new RuntimeSourceRouteDefinition(
                 route.SourceId ?? string.Empty, route.OutputIds ?? [], route.LoopEnabled,
-                route.ScriptId, route.ScriptMatchMode ?? "exact"));
+                route.ScriptId, route.ScriptMatchMode ?? "exact", route.SyncOnScriptResourceChanged, route.DetachedScriptAxes));
             return MapRuntimeRoutingOperation(await registry.SetAsync(routes, cancellationToken)
                 .ConfigureAwait(false));
         });
+        app.MapPost("/api/v1/runtime/routes/{sourceId}/navigate", async (string sourceId, RouteNavigationRequest request,
+            RuntimeRoutingRegistry registry, RuntimeScriptEvaluator evaluator, HeadlessPlayerEngine engine,
+            CancellationToken cancellationToken) =>
+        {
+            if (ToNavigationSelection(request) is not { } selection)
+                return Problem(StatusCodes.Status400BadRequest, "Invalid navigation selection",
+                    "Supply a supported action and only its required selectors.", "invalid_navigation");
+            var operation = await registry.NavigateAsync(sourceId, selection, evaluator, engine, cancellationToken)
+                .ConfigureAwait(false);
+            return operation.Status switch
+            {
+                RouteNavigationStatus.Success => Results.Ok(new { sourceId, operation.ScriptId, operation.PositionSeconds }),
+                RouteNavigationStatus.Missing => Problem(StatusCodes.Status404NotFound, "Navigation destination missing",
+                    operation.Error!, "navigation_not_found"),
+                RouteNavigationStatus.Conflict => Problem(StatusCodes.Status409Conflict, "Navigation unavailable",
+                    operation.Error!, "navigation_unavailable"),
+                _ => Problem(StatusCodes.Status502BadGateway, "Media source rejected navigation",
+                    operation.Error!, "navigation_rejected")
+            };
+        });
+        const string segmentLoopPath = "/api/v1/runtime/routes/{sourceId}/segment-loop";
+        app.MapGet(segmentLoopPath, async (string sourceId, RuntimeRoutingRegistry registry,
+            RuntimeScriptEvaluator evaluator, HeadlessPlayerEngine engine, CancellationToken cancellationToken)
+            => MapSegmentLoop(await registry.SegmentAsync(sourceId, null, false, evaluator, engine, cancellationToken)));
+        app.MapPut(segmentLoopPath, async (string sourceId, RouteSegmentLoopRequest request, RuntimeRoutingRegistry registry,
+            RuntimeScriptEvaluator evaluator, HeadlessPlayerEngine engine, CancellationToken cancellationToken) =>
+        {
+            var valid = request.CurrentChapter ? request.StartSeconds is null && request.EndSeconds is null
+                : request.StartSeconds is { } start && request.EndSeconds is { } end
+                    && double.IsFinite(start) && double.IsFinite(end) && start >= 0 && end > start;
+            return valid ? MapSegmentLoop(await registry.SegmentAsync(sourceId, request, false, evaluator, engine, cancellationToken))
+                : Problem(StatusCodes.Status400BadRequest, "Invalid segment", "Supply an ordered range or currentChapter.", "invalid_segment");
+        });
+        app.MapDelete(segmentLoopPath, async (string sourceId, RuntimeRoutingRegistry registry,
+            RuntimeScriptEvaluator evaluator, HeadlessPlayerEngine engine, CancellationToken cancellationToken)
+            => MapSegmentLoop(await registry.SegmentAsync(sourceId, null, true, evaluator, engine, cancellationToken)));
         app.MapGet("/api/v1/devices/serial", (HttpContext context) =>
         {
             var root = Environment.GetEnvironmentVariable("MFP_SERIAL_BY_ID_ROOT");
@@ -369,10 +405,9 @@ public static class ServerProgram
                     error ?? "The folder could not be deleted.", "folder_delete_failed");
             return Results.NoContent();
         });
-        app.MapGet("/api/v1/scripts/{id}", (string id, ScriptCatalog catalog) =>
-            catalog.TryRead(id, out var response)
-                ? Results.Ok(response)
-                : Problem(StatusCodes.Status404NotFound, "Script not found", "The requested script id is not in the catalog.", "script_not_found"));
+        app.MapGet("/api/v1/scripts/{id}", (string id, ScriptCatalog catalog) => ReadScript(id, catalog));
+        // Query binding preserves catalog IDs containing path separators.
+        app.MapGet("/api/v1/script-content", (string id, ScriptCatalog catalog) => ReadScript(id, catalog));
         app.MapPost("/api/v1/scripts", (ScriptUploadRequest request, ScriptCatalog catalog,
             RuntimeScriptEvaluator evaluator) =>
         {
@@ -397,8 +432,8 @@ public static class ServerProgram
             string? content = null;
             if (!string.IsNullOrWhiteSpace(request.Id))
             {
-                if (!catalog.TryRead(request.Id, out var file))
-                    return Problem(StatusCodes.Status404NotFound, "Script not found", "The requested script id is not in the catalog.", "script_not_found");
+                if (!catalog.TryRead(request.Id, out var file, out var failure))
+                    return ScriptReadProblem(failure);
                 name = file!.Script.Name;
                 source = $"catalog/{file.Script.Id}";
                 content = file.Content;
@@ -445,10 +480,57 @@ public static class ServerProgram
         app.MapFallbackToFile("index.html");
     }
 
+    private static IResult MapSegmentLoop(RouteSegmentLoopResult result) => result.Status switch
+    {
+        RouteNavigationStatus.Success when result.Phase is not null => Results.Ok(new { active = result.StartSeconds.HasValue,
+            result.StartSeconds, result.EndSeconds, result.OwnerSourceId, result.Phase }),
+        RouteNavigationStatus.Success => Results.Ok(new { active = result.StartSeconds.HasValue, result.StartSeconds, result.EndSeconds, result.OwnerSourceId }),
+        RouteNavigationStatus.Missing => Problem(StatusCodes.Status404NotFound, "Segment unavailable", result.Error!, "segment_not_found"),
+        _ => Problem(StatusCodes.Status409Conflict, "Segment unavailable", result.Error!, "segment_unavailable")
+    };
+
+    private static IResult ReadScript(string id, ScriptCatalog catalog)
+        => catalog.TryRead(id, out var response, out var failure) ? Results.Ok(response) : ScriptReadProblem(failure);
+
+    private static IResult ScriptReadProblem(ScriptReadFailure failure) => failure switch
+    {
+        ScriptReadFailure.Forbidden => Problem(StatusCodes.Status403Forbidden, "Script is not readable",
+            "The service does not have permission to read the requested script.", "script_read_forbidden"),
+        ScriptReadFailure.Unreadable => Problem(StatusCodes.Status422UnprocessableEntity, "Script read failed",
+            "The requested file could not be read as a supported script.", "script_unreadable"),
+        _ => Problem(StatusCodes.Status404NotFound, "Script not found", "The requested script id is not in the catalog.", "script_not_found")
+    };
+
     private static IResult Command(HeadlessPlayerEngine engine, Action action)
     {
         action();
         return Results.Ok(ApiModelMapper.ToStatus(engine.Current));
+    }
+
+    private static ScriptNavigationSelection? ToNavigationSelection(RouteNavigationRequest request)
+    {
+        if (!double.IsFinite(request.OffsetSeconds) || Math.Abs(request.OffsetSeconds) > 86_400)
+            return null;
+        var action = request.Action?.Trim().ToLowerInvariant();
+        if (action != "script-start" && (request.OffsetSeconds != 0 || request.OnlyWhenBefore))
+            return null;
+        var validName = !string.IsNullOrWhiteSpace(request.Name) && request.Name.Length <= 256 && request.Index is null;
+        var validIndex = request.Index is >= 0 && request.Name is null;
+        var noSelector = request.Name is null && request.Index is null;
+        ScriptNavigationAction? type = action switch
+        {
+            "bookmark-name" when validName => ScriptNavigationAction.BookmarkName,
+            "bookmark-index" when validIndex => ScriptNavigationAction.BookmarkIndex,
+            "bookmark-next" when noSelector => ScriptNavigationAction.BookmarkNext,
+            "bookmark-previous" when noSelector => ScriptNavigationAction.BookmarkPrevious,
+            "chapter-name" when validName => ScriptNavigationAction.ChapterName,
+            "chapter-index" when validIndex => ScriptNavigationAction.ChapterIndex,
+            "chapter-next" when noSelector => ScriptNavigationAction.ChapterNext,
+            "chapter-previous" when noSelector => ScriptNavigationAction.ChapterPrevious,
+            "script-start" when noSelector => ScriptNavigationAction.ScriptStart,
+            _ => null
+        };
+        return type is { } value ? new(value, request.Name, request.Index, request.OffsetSeconds, request.OnlyWhenBefore) : null;
     }
 
     private static OutputTargetDefinition ToDefinition(string? id, OutputTargetRequest request)
@@ -457,7 +539,8 @@ public static class ServerProgram
             request.BaudRate, request.Parity, request.DataBits, request.StopBits,
             request.DtrEnable, request.RtsEnable, request.SourceAxis, request.UpdateRateHz,
             request.DeviceName, request.DeviceIndex, request.ActuatorType, request.ActuatorIndex,
-            request.DurationMilliseconds);
+            request.DurationMilliseconds, request.TCodeAxes, request.TCodeOutputPrecision,
+            request.SendDirtyValuesOnly, request.OffloadElapsedTime, request.UpdateType);
 
     private static MediaSourceDefinition ToDefinition(string? id, MediaSourceRequest request)
         => new(id ?? string.Empty, request.Name ?? string.Empty, request.Kind ?? string.Empty,
@@ -713,7 +796,15 @@ internal static class OpenApiDocument
             ["/api/v1/device-axes"] = new { get = Operation("List the fixed device axis settings"), put = Operation("Replace the complete device axis configuration") },
             ["/api/v1/device-axes/{axis}"] = new { put = Operation("Update one fixed device axis setting"), delete = Operation("Reset one fixed device axis setting") },
             ["/api/v1/scripts"] = new { get = Operation("List scripts"), post = Operation("Upload a JSON script") },
+            ["/api/v1/script-content"] = new { get = Operation("Read a script by catalog ID") },
             ["/api/v1/scripts/load"] = new { post = Operation("Load a Funscript") },
+            ["/api/v1/runtime/routes/{sourceId}/navigate"] = new { post = Operation("Seek a named route by script metadata") },
+            ["/api/v1/runtime/routes/{sourceId}/segment-loop"] = new
+            {
+                get = Operation("Read the runtime route segment"),
+                put = Operation("Set a runtime route segment by range or current chapter"),
+                delete = Operation("Clear the runtime route segment")
+            },
             ["/api/v1/player/play"] = new { post = Operation("Play") },
             ["/api/v1/player/pause"] = new { post = Operation("Pause") },
             ["/api/v1/player/stop"] = new { post = Operation("Stop") },

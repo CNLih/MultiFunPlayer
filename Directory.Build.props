@@ -5,4 +5,10 @@
     <!-- WPF projects can be restored from Linux when the SDK is provisioned there. -->
     <EnableWindowsTargeting Condition="'$(OS)' != 'Windows_NT'">true</EnableWindowsTargeting>
   </PropertyGroup>
+  <!-- A RID publish needs restored runtime assets without changing the portable
+       locks used by regular builds and the framework-dependent Docker image. -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64' Or '$(RuntimeIdentifier)' == 'linux-arm64'">
+    <RuntimeIdentifiers>linux-x64;linux-arm64</RuntimeIdentifiers>
+    <NuGetLockFilePath>$(MSBuildProjectDirectory)/packages.linux.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
 </Project>
